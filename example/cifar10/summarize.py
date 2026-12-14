@@ -10,20 +10,25 @@ import statistics
 MODELS = {"resnet18": "ResNet-18", "mobilenetv2": "MobileNetV2"}
 
 
-def parse(path, model, epochs, batch):
+def parse(path, model, epochs, batch, ranks=1):
+    if ranks not in (1, 2) or not 0 < batch <= 50000 or batch % ranks:
+        raise ValueError("expected an even split of the global batch across ranks")
     lines = path.read_text().splitlines()
-    if not lines or not all(
-        word in lines[0].split()
-        for word in (
-            f"model={model}",
-            "world=1",
-            "synthetic=0",
-            "augment=1",
-            f"batch={batch}",
-            "resume_step=0",
-        )
-    ):
-        raise ValueError(f"not a full augmented single-device run in {path}")
+    headers = [set(line.split()) for line in lines if line.startswith("model=")]
+    required = {
+        f"model={model}",
+        f"world={ranks}",
+        "synthetic=0",
+        "augment=1",
+        f"batch={batch // ranks}",
+        "resume_step=0",
+    }
+    if len(headers) != ranks or not all(required <= header for header in headers):
+        raise ValueError(f"not a full augmented run with {ranks} ranks in {path}")
+    if ranks == 2 and sorted(
+        [word for word in header if word.startswith("rank=")] for header in headers
+    ) != [["rank=0"], ["rank=1"]]:
+        raise ValueError(f"missing or repeated training rank in {path}")
     result = []
     pending = None
     steps = 50000 // batch
@@ -56,7 +61,7 @@ def parse(path, model, epochs, batch):
     return result
 
 
-def chart(records, seed, epochs, batch):
+def chart(records, seed, epochs, batch, ranks=1):
     panels = []
     fields = [
         ("top1", "test", "top1"),
@@ -82,7 +87,8 @@ def chart(records, seed, epochs, batch):
     return {
         "schema_version": 2,
         "meta": {
-            "title": "CIFAR-10 · InfiniTrain 单卡训练",
+            "title": "CIFAR-10 · InfiniTrain "
+            + ("单卡训练" if ranks == 1 else "双卡 DDP 训练"),
             "aggregation_note": f"每轮评估全部 10,000 张测试图。训练计时含取样与传输。单次训练，batch {batch}，seed {seed}。平滑仅用于观察趋势，末轮数值请看原始线。",
             "default_smoothing": 0.9,
             "default_panel": {"metric": "top1", "split": "test"},
@@ -125,6 +131,7 @@ def main():
     parser.add_argument("root", type=Path)
     parser.add_argument("--epochs", type=int, default=20)
     parser.add_argument("--batch", type=int, default=128)
+    parser.add_argument("--ranks", type=int, choices=[1, 2], default=1)
     parser.add_argument("--seed", type=int, help="Required for training logs")
     args = parser.parse_args()
     root = args.root
@@ -134,7 +141,7 @@ def main():
     if args.seed is None:
         parser.error("--seed is required when summarizing training logs")
     records = {
-        name: parse(root / f"{key}.train", key, args.epochs, args.batch)
+        name: parse(root / f"{key}.train", key, args.epochs, args.batch, args.ranks)
         for key, name in MODELS.items()
     }
     with (root / "epochs.csv").open("w", newline="") as stream:
@@ -151,7 +158,7 @@ def main():
             )
     (root / "curves.json").write_text(
         json.dumps(
-            chart(records, args.seed, args.epochs, args.batch),
+            chart(records, args.seed, args.epochs, args.batch, args.ranks),
             ensure_ascii=False,
             indent=2,
         )

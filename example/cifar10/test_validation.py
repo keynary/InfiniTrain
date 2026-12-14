@@ -88,6 +88,12 @@ class ValidationTest(unittest.TestCase):
 
         write(records)
         self.assertEqual(rates(path, 2, 128), {"resnet18": 100, "mobilenetv2": 100})
+        write([r | {"cuda_graph": True} for r in records])
+        self.assertEqual(
+            rates(path, 2, 128, True), {"resnet18": 100, "mobilenetv2": 100}
+        )
+        with self.assertRaises(ValueError):
+            rates(path, 2, 128)
         for change in (
             dict(batch=64),
             dict(ranks=1),
@@ -110,6 +116,27 @@ class ValidationTest(unittest.TestCase):
         self.assertGreater(stats(a, torch.zeros_like(a))["rel_l2"], 1e12)
         with self.assertRaises(ValueError):
             stats(a, b.unsqueeze(0))
+
+    def test_summary_checks_both_ranks_and_uses_global_batch(self):
+        path = self.root / "resnet18.train"
+        header = "model=resnet18 rank={} world=2 synthetic=0 augment=1 batch=64 resume_step=0\n"
+        log = (
+            header.format(1)
+            + header.format(0)
+            + "train epoch=1 step=390 measured_steps=390 seconds=20 loss=1\n"
+            + "eval epoch=1 samples=10000 top1=40 test_loss=1.2\n"
+        )
+        path.write_text(log)
+        self.assertEqual(parse(path, "resnet18", 1, 128, 2)[0]["top1"], 40)
+        for case in (
+            log.replace(header.format(1), ""),
+            log.replace("rank=1", "rank=0"),
+            log.replace("batch=64", "batch=128", 1),
+            log.replace("390", "781"),
+        ):
+            with self.subTest(case=case), self.assertRaises(ValueError):
+                path.write_text(case)
+                parse(path, "resnet18", 1, 128, 2)
 
     def test_summary_rejects_smoke_runs(self):
         path = self.root / "resnet18.train"

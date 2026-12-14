@@ -16,7 +16,7 @@ MODELS = ("resnet18", "mobilenetv2")
 REPEATS = 3
 
 
-def rates(path, ranks, batch):
+def rates(path, ranks, batch, graph=False):
     results = {model: {} for model in MODELS}
     with path.open() as stream:
         for row in csv.DictReader(stream):
@@ -25,7 +25,7 @@ def rates(path, ranks, batch):
             model = row["model"]
             if (
                 row["device"] != "cuda"
-                or row["cuda_graph"] != "False"
+                or row["cuda_graph"] != str(graph)
                 or int(row["ranks"]) != ranks
                 or int(row["batch"]) != batch
                 or int(row["warmup"]) != 10
@@ -53,6 +53,11 @@ def main():
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--batch", type=int, default=128)
     parser.add_argument("--require-5090", action="store_true")
+    parser.add_argument(
+        "--cuda-graph",
+        action="store_true",
+        help="Check DDP replay against eager updates and benchmark replay on both sides",
+    )
     args = parser.parse_args()
     if not 0 < args.batch <= 10000 or args.batch % 2:
         parser.error("the global batch must be even and fit five CIFAR-10 updates")
@@ -95,6 +100,7 @@ def main():
             model,
             "cuda",
             out / model,
+            graph=args.cuda_graph,
             launcher=args.launcher,
             batch=args.batch,
         )
@@ -118,17 +124,25 @@ def main():
             str(REPEATS),
             "--output",
             path,
+            *(["--cuda-graph"] if args.cuda_graph else []),
         )
-        speed[ranks] = rates(path, ranks, args.batch)
+        speed[ranks] = rates(path, ranks, args.batch, args.cuda_graph)
 
     with (out / "scaling.csv").open("w", newline="") as stream:
         writer = csv.writer(stream)
         writer.writerow(
-            ["model", "global_batch", "single_img_s", "dual_img_s", "speedup"]
+            [
+                "model",
+                "global_batch",
+                "single_img_s",
+                "dual_img_s",
+                "speedup",
+                "cuda_graph",
+            ]
         )
         for model in MODELS:
             one, two = speed[1][model], speed[2][model]
-            writer.writerow([model, args.batch, one, two, two / one])
+            writer.writerow([model, args.batch, one, two, two / one, args.cuda_graph])
             print(
                 f"{model} global batch {args.batch} · {one:.2f} -> {two:.2f} images/s · {two / one:.3f}x"
             )

@@ -32,12 +32,14 @@ def run(binary, data, model, device, root, graph=False, launcher=None, batch=8):
             INFINITRAIN_CUDNN_DETERMINISTIC="1",
             CUBLAS_WORKSPACE_CONFIG=":4096:8",
         )
-        replay = graph and name in ("split", "continued")
-        extra = ["--cuda_graph"] if replay else []
+        graph_epochs = (
+            {"split": 1, "continued": 1, "replay": 2}.get(name, 0) if graph else 0
+        )
+        extra = ["--cuda_graph"] if graph_epochs else []
         log = subprocess.check_output(base + extra + list(options), text=True, env=env)
         (root / f"{name}.log").write_text(log)
-        if replay and "cuda_graph=1" not in log:
-            raise RuntimeError(f"missing graph execution in {name}")
+        if log.count("cuda_graph=1 ") != ranks * graph_epochs:
+            raise RuntimeError(f"unexpected number of graph executions in {name}")
         return [line for line in log.splitlines() if line.startswith("eval epoch=")]
 
     full = root / "full"
@@ -66,6 +68,16 @@ def run(binary, data, model, device, root, graph=False, launcher=None, batch=8):
     ):
         raise RuntimeError("step, learning rate or loss mismatch")
 
+    # Resuming creates a fresh process. Also check that destroying the first
+    # epoch's graph and capturing the next one in place keeps the same state.
+    comparisons = [split]
+    if graph:
+        replay = root / "replay"
+        metrics = execute("replay", f"--save={replay}", f"--indices={replay}")
+        if metrics != expected or updates("replay") != reference:
+            raise RuntimeError("continuous replay differs from eager training")
+        comparisons.append(replay)
+
     def checksum(path):
         with path.open("rb") as f:
             return hashlib.file_digest(f, "sha256").hexdigest()
@@ -82,8 +94,9 @@ def run(binary, data, model, device, root, graph=False, launcher=None, batch=8):
         for suffix in ["-1.txt", "-2.txt", ".bin"]:
             name = f"rank{rank}{suffix}"
             left = checksum(full / name)
-            if left != checksum(split / name):
-                raise RuntimeError(f"mismatch {name}")
+            for directory in comparisons:
+                if left != checksum(directory / name):
+                    raise RuntimeError(f"mismatch {directory.name}/{name}")
             print(model, device, name, left)
     print(
         f"{model} ranks={ranks} graph={graph} identical losses, eval, sampler and final checkpoint"
@@ -108,8 +121,8 @@ def main():
         parser.error("--cuda-graph requires --device cuda")
     if not 0 < args.batch <= 50000 // (5 if args.cuda_graph or args.launcher else 2):
         parser.error("batch does not fit the CIFAR-10 replay")
-    if args.launcher and (args.device != "cuda" or args.cuda_graph or args.batch % 2):
-        parser.error("--launcher requires two CUDA ranks, an even batch and eager mode")
+    if args.launcher and (args.device != "cuda" or args.batch % 2):
+        parser.error("--launcher requires two CUDA ranks and an even batch")
     for model in args.models:
         with tempfile.TemporaryDirectory() as root:
             run(

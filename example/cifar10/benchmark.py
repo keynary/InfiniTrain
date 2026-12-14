@@ -83,12 +83,12 @@ def run(args, model, batch, root, repeat):
     metrics = next(line for line in log.splitlines() if line.startswith("train epoch="))
     metrics = dict(word.split("=", 1) for word in metrics.split()[1:])
     peaks = [
-        line.split("graph_peak_mib=")[1]
+        int(line.split("graph_peak_mib=")[1])
         for line in log.splitlines()
         if "graph_peak_mib=" in line
     ]
     if (
-        len(peaks) != int(args.cuda_graph)
+        len(peaks) != (args.ranks if args.cuda_graph else 0)
         or int(metrics["measured_steps"]) != args.steps
     ):
         raise RuntimeError("unexpected capture mode or number of timed steps")
@@ -119,7 +119,7 @@ def run(args, model, batch, root, repeat):
         cxx_ms=batch * 1e3 / rate,
         torch_ms=batch * 1e3 / reference if reference else None,
         cxx_peak_mib=metrics["peak_mb"] if args.device == "cuda" else None,
-        cxx_graph_peak_mib=peaks[0] if peaks else None,
+        cxx_graph_peak_mib=max(peaks, default=None),
         torch_peak_mib=peak,
         cxx_mean_loss=float(metrics["loss"]),
         torch_mean_loss=mean_loss,
@@ -143,7 +143,7 @@ def main():
     parser.add_argument(
         "--cuda-graph",
         action="store_true",
-        help="Capture and replay the full SGD step in both runtimes",
+        help="Replay the full SGD step (including DDP collectives for multiple ranks)",
     )
     parser.add_argument(
         "--cpu-im2col",
@@ -151,12 +151,8 @@ def main():
         help="Use the ATen CPU convolution path for the im2col comparison",
     )
     args = parser.parse_args()
-    if args.cuda_graph and (
-        args.device != "cuda" or args.ranks != 1 or args.warmup < 3
-    ):
-        parser.error(
-            "--cuda-graph requires a single CUDA device and at least three warmup steps"
-        )
+    if args.cuda_graph and (args.device != "cuda" or args.warmup < 3):
+        parser.error("--cuda-graph requires CUDA and at least three warmup steps")
     if args.cpu_im2col:
         if args.device != "cpu":
             parser.error("--cpu-im2col requires CPU")
@@ -166,6 +162,8 @@ def main():
         parser.error("multi-GPU runs need --launcher and --device cuda")
     if args.steps < 1 or args.warmup < 0 or args.repeat < 1 or args.ranks < 1:
         parser.error("invalid benchmark length or number of ranks")
+    if any(b <= 0 or b % args.ranks for b in args.batches):
+        parser.error("each global batch must divide evenly across ranks")
     torch.backends.cuda.matmul.allow_tf32 = False
     torch.backends.cudnn.allow_tf32 = False
     deterministic = os.getenv("INFINITRAIN_CUDNN_DETERMINISTIC") == "1"

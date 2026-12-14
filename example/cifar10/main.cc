@@ -55,8 +55,8 @@
 #include "example/cifar10/state.h"
 
 DEFINE_bool(cuda_graph, false,
-            "Capture a complete single-GPU update after the first eager step "
-            "of each epoch");
+            "Replay a complete CUDA update after one eager step on a single "
+            "GPU or two eager steps in DDP each epoch");
 DEFINE_string(model, "resnet18", "resnet18 or mobilenetv2");
 DEFINE_bool(trace_layers, false,
             "Save the first training step's layer outputs under --dump");
@@ -208,9 +208,8 @@ void Run() {
   }
   CHECK(world == 1 || FLAGS_device == "cuda");
   if (FLAGS_cuda_graph) {
-    CHECK(world == 1 && FLAGS_device == "cuda" && FLAGS_dump.empty() &&
-          !FLAGS_eval_only)
-        << "CUDA graph requires one GPU without diagnostic dumps";
+    CHECK(FLAGS_device == "cuda" && FLAGS_dump.empty() && !FLAGS_eval_only)
+        << "CUDA graph requires CUDA training without diagnostic dumps";
   }
   Device device = FLAGS_device == "cpu" ? Device()
                                         : Device(Device::DeviceType::kCUDA,
@@ -298,7 +297,10 @@ void Run() {
   int steps = FLAGS_steps ? FLAGS_steps : available;
   CHECK(steps > FLAGS_warmup &&
         (bench || FLAGS_synthetic || steps <= available));
-  if (FLAGS_cuda_graph) CHECK_GT(steps, 1);
+  // DDP records gradient order in the first backward and rebuilds the buckets
+  // on the next iteration. Capture only after their addresses are stable.
+  const int eager_steps = ddp ? 2 : 1;
+  if (FLAGS_cuda_graph) CHECK_GT(steps, eager_steps);
   CHECK(progress.epoch < end && progress.step == progress.epoch * steps);
   for (int epoch = progress.epoch; epoch < end; ++epoch) {
     model->Train();
@@ -391,7 +393,7 @@ void Run() {
       ++progress.step;
       T loss;
 #ifdef USE_CUDA
-      if (FLAGS_cuda_graph && s > 0) {
+      if (FLAGS_cuda_graph && s >= eager_steps) {
         loss = graph.Run(x, y, opt, step);
       } else
 #endif

@@ -56,7 +56,7 @@ python example/cifar10/summarize.py "$OUT" --seed 42
 - ResNet-18 从步幅 1 的 3×3 卷积开始，四个阶段各两个残差块，通道数为 64、128、256、512。跨阶段由步幅 2 的 1×1 卷积加 BN 投影。
 - MobileNetV2 宽度倍率为 1。首层步幅为 1，七个阶段输出 16、24、32、64、96、160、320 通道，首块步幅依次为 1、1、2、2、1、2、1。扩张层和深度卷积之后使用 BN、ReLU6，投影保持线性。最后映射到 1,280 通道。两套网络都使用全局平均池化和 10 类线性分类头。
 - 优化器在一次遍历中完成 L2 衰减、动量与参数更新。按轮余弦调度，以 0 为首轮序号。训练日志记录每轮平均损失、实际计时步数、耗时、吞吐和 CUDA 池峰值。CPU 路径的显存项无意义。评估记录样本加权交叉熵和百分比 Top-1。
-- `epochs.csv` 和 `curves.json` 来自逐轮日志。汇总脚本检查训练批次数和测试集覆盖情况，只接受单设备完整增强训练。
+- `epochs.csv` 和 `curves.json` 来自逐轮日志。汇总脚本检查完整增强训练的批次数和测试集覆盖情况。默认使用单卡日志。双卡日志用 `--ranks 2`，`--batch` 始终表示全局批量。
 
 ## 保存、恢复与数值校验
 
@@ -105,9 +105,9 @@ python example/cifar10/compare_runs.py --device cuda --data "$DATA" \
 
 基准脚本固定相同的设备端批次、初始权重、FP32 和优化器，默认批量 32、64、128、256，计时包含前向、反向、清梯度和优化器。两端在计时边界同步。对照脚本交替运行两个版本，包含真实样本选择、增强和传输，报告各自的中位吞吐。显存池高水位与 PyTorch 分配器统计口径有差异。运行时记录确定性设置，避免混用不同条件的计时。
 
-### 单卡 CUDA Graph
+### CUDA Graph
 
-训练命令增加 `--cuda_graph` 即可启用。默认关闭。这个选项适合调度开销占比较大的小批量训练。每轮先执行一次普通更新，第二步录制并回放完整的前向、反向、SGD 和损失累加。后续每步将新图像和标签复制到固定地址再回放。学习率按值录入，每轮重新录制。普通训练默认计入录制时间。仅支持每轮至少两步的单卡 CUDA 训练，不支持 DDP、逐步导出或单独推理。
+训练命令增加 `--cuda_graph` 即可启用。默认关闭。这个选项适合调度开销占比较大的小批量训练。每轮单卡先执行一次普通更新，双卡先执行两次，留出记录梯度就绪顺序和重建分桶的时间。随后录制并回放完整的前向、反向、DDP 梯度通信、SGD 和损失累加。后续每步将新图像和标签复制到固定地址再回放。学习率按值录入，每轮重新录制。普通训练默认计入录制时间。每轮单卡至少两步，双卡至少三步。回放无法与逐步导出或单独推理一起使用。
 
 ```bash
 python example/cifar10/check_resume.py --device cuda --binary build/gpu/cifar10 \
@@ -121,7 +121,7 @@ python example/cifar10/compare_runs.py --device cuda --data "$DATA" \
 python example/cifar10/summarize.py "$OUT/graph.csv"
 ```
 
-恢复测试使用确定性卷积，比较连续普通训练与分两次启动的回放训练，逐步核对学习率、损失、评估结果、采样顺序和完整检查点。固定批次基准里的 `--cuda-graph` 同时启用 PyTorch 和 InfiniTrain 的回放，预热至少三步。端到端对照里的 `--after-graph` 只对后一个程序启用回放。预热设为 0 可计入首次录制成本。图分配器峰值 `graph_peak_mib` 与常规内存池峰值分别统计，二者的峰值可能出现在不同时刻。
+恢复测试使用确定性卷积，比较连续普通训练、连续回放训练和分两次启动的回放训练，逐步核对学习率、损失、评估结果、采样顺序和完整检查点。固定批次基准里的 `--cuda-graph` 至少预热三步，单卡同时启用 PyTorch 和 InfiniTrain 的回放，双卡只测 InfiniTrain。端到端对照里的 `--after-graph` 只对后一个程序启用回放。预热设为 0 可计入首次录制成本。图分配器峰值 `graph_peak_mib` 与常规内存池峰值分别统计，二者的峰值可能出现在不同时刻。双卡基准的图分配器峰值取两个 rank 的较大值。
 
 ### 同机双卡
 
@@ -131,6 +131,28 @@ python example/cifar10/summarize.py "$OUT/graph.csv"
 CUDA_VISIBLE_DEVICES=0,1 python example/cifar10/verify_ddp.py --require-5090 \
   --launcher build/gpu/infini_run --binary build/gpu/cifar10 --data "$DATA" \
   --batch 128 --output "$OUT/ddp-suite"
+CUDA_VISIBLE_DEVICES=0,1 python example/cifar10/verify_ddp.py --require-5090 \
+  --launcher build/gpu/infini_run --binary build/gpu/cifar10 --data "$DATA" \
+  --batch 128 --cuda-graph --output "$OUT/ddp-graph"
+```
+
+第二条命令先用普通执行导出首步梯度，再对照回放与普通训练的逐步结果和完整检查点。吞吐对照两侧均启用回放。比较 `scaling.csv` 时请核对 `cuda_graph` 和全局批量。固定批次不计取样和录图开销，完整训练耗时需另测。
+
+若需计入每步的取样、增强和传输，用同一份可执行文件交替运行单卡与双卡。下面每次预热 10 步，计时 200 步。去掉 `--cuda-graph` 即可在两侧都关闭回放。CSV 中 `ranks` 标明实际进程数。
+
+```bash
+CUDA_VISIBLE_DEVICES=0,1 python example/cifar10/compare_runs.py --device cuda \
+  --before build/gpu/cifar10 --after build/gpu/cifar10 --data "$DATA" \
+  --ddp-launcher build/gpu/infini_run --cuda-graph --batch 128 \
+  --warmup 10 --steps 200 --repeats 3 --out "$OUT/scaling-pipeline.csv"
+```
+
+如 RTX 5090 在首次 AllReduce 时出现 `enqueue.cc:1500 ... invalid argument`，可先用两个独立进程测试 NCCL 求和，再检查实际加载的动态库。在 CUDA 12.8 的一套环境中，NCCL 2.25.1 可复现这一错误，在独立目录加载 2.27.5 后通信通过。下面的设置仅作用于当前 shell 及其子进程。
+
+```bash
+python -m pip install --no-deps --target "$OUT/nccl" nvidia-nccl-cu12==2.27.5
+export LD_LIBRARY_PATH="$OUT/nccl/nvidia/nccl/lib:${LD_LIBRARY_PATH:-}"
+ldd build/gpu/cifar10 | grep nccl
 ```
 
 也可单独启动双卡训练或检查一批梯度。
