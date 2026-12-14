@@ -15,6 +15,19 @@
 #include <utility>
 #include <vector>
 
+#ifdef USE_CUDA
+#include <stddef.h>
+
+#include <cuda_runtime.h>
+
+#include "infini_train/include/common/cuda/common_cuda.h"
+#include "infini_train/include/core/runtime/runtime_common.h"
+
+#include "infini_train/src/core/runtime/cuda/cuda_runtime_common.h"
+
+#include <driver_types.h>
+#endif
+
 #include "gflags/gflags.h"
 #include "glog/logging.h"
 
@@ -41,6 +54,9 @@
 #include "example/cifar10/net.h"
 #include "example/cifar10/state.h"
 
+DEFINE_bool(cuda_graph, false,
+            "Capture a complete single-GPU update after the first eager step "
+            "of each epoch");
 DEFINE_string(model, "resnet18", "resnet18 or mobilenetv2");
 DEFINE_bool(trace_layers, false,
             "Save the first training step's layer outputs under --dump");
@@ -81,6 +97,55 @@ namespace parallel = nn::parallel;
 namespace global = parallel::global;
 using T = std::shared_ptr<Tensor>;
 using Clock = std::chrono::steady_clock;
+#ifdef USE_CUDA
+// An epoch owns the graph because SGD captures its learning rate by value.
+// Optimizer state and BN buffers are persistent. All intermediate tensors,
+// including gradients, must die inside the capture.
+class StepGraph final {
+ public:
+  StepGraph() = default;
+  StepGraph(const StepGraph&) = delete;
+  StepGraph& operator=(const StepGraph&) = delete;
+  ~StepGraph() {
+    if (exec_) CUDA_CHECK(cudaGraphExecDestroy(exec_));
+    if (graph_) CUDA_CHECK(cudaGraphDestroy(graph_));
+  }
+
+  template <typename Step>
+  T Run(const T& x, const T& y, Optimizer& opt, Step&& step) {
+    if (!exec_) {
+      auto dev = x->GetDevice();
+      stream_ = dynamic_cast<core::cuda::CudaStream*>(
+                    core::GetDeviceGuardImpl(dev.type())->GetStream(dev))
+                    ->cuda_stream();
+      x_ = x;
+      y_ = y;
+      loss_ = std::make_shared<Tensor>(std::vector<int64_t>{},
+                                       DataType::kFLOAT32, dev);
+      opt.ZeroGrad();
+      CUDA_CHECK(cudaStreamSynchronize(stream_));
+      CUDA_CHECK(
+          cudaStreamBeginCapture(stream_, cudaStreamCaptureModeThreadLocal));
+      loss_->CopyFrom(step(x_, y_));
+      opt.ZeroGrad();
+      CUDA_CHECK(cudaStreamEndCapture(stream_, &graph_));
+      CUDA_CHECK(cudaGraphInstantiate(&exec_, graph_, 0));
+    } else {
+      if (x_.get() != x.get()) x_->CopyFrom(x);
+      if (y_.get() != y.get()) y_->CopyFrom(y);
+    }
+    CUDA_CHECK(cudaGraphLaunch(exec_, stream_));
+    return loss_;
+  }
+
+ private:
+  T x_, y_, loss_;
+  cudaStream_t stream_ = nullptr;
+  cudaGraph_t graph_ = nullptr;
+  cudaGraphExec_t exec_ = nullptr;
+};
+#endif
+
 void Sync(Device device) {
   core::GetDeviceGuardImpl(device.type())->SynchronizeDevice(device);
 }
@@ -142,6 +207,11 @@ void Run() {
           FLAGS_eval_batches == -1);
   }
   CHECK(world == 1 || FLAGS_device == "cuda");
+  if (FLAGS_cuda_graph) {
+    CHECK(world == 1 && FLAGS_device == "cuda" && FLAGS_dump.empty() &&
+          !FLAGS_eval_only)
+        << "CUDA graph requires one GPU without diagnostic dumps";
+  }
   Device device = FLAGS_device == "cpu" ? Device()
                                         : Device(Device::DeviceType::kCUDA,
                                                  global::GetDeviceIndex(0));
@@ -228,6 +298,7 @@ void Run() {
   int steps = FLAGS_steps ? FLAGS_steps : available;
   CHECK(steps > FLAGS_warmup &&
         (bench || FLAGS_synthetic || steps <= available));
+  if (FLAGS_cuda_graph) CHECK_GT(steps, 1);
   CHECK(progress.epoch < end && progress.step == progress.epoch * steps);
   for (int epoch = progress.epoch; epoch < end; ++epoch) {
     model->Train();
@@ -272,16 +343,10 @@ void Run() {
     total->Fill(0.f);
     const auto accumulate =
         Dispatcher::Instance().GetKernel({device.type(), "AccumulateGrad"});
-    for (int s = 0; s < steps; ++s) {
-      if (s == FLAGS_warmup) {
-        Sync(device);
-        impl->ResetMemPoolHighWatermarks(device);
-        begin = Clock::now();
-      }
-      auto [x, y] =
-          bench ? fixed
-                : data.Batch(&shard[(s % available) * batch], batch, device,
-                             FLAGS_augment ? &progress.augment : nullptr);
+#ifdef USE_CUDA
+    StepGraph graph;
+#endif
+    auto step = [&](const T& x, const T& y) {
       opt.ZeroGrad();
       auto logits = (*train)({x})[0];
       if (trace) {
@@ -292,8 +357,8 @@ void Run() {
       auto loss = criterion.Forward({logits, y})[0];
       loss->Backward();
       if (ddp) ddp->FinishGradSync();
-      ++progress.step;
-      std::string stem = std::to_string(progress.step);
+      const std::string stem =
+          dump.empty() ? std::string() : std::to_string(progress.step);
       if (!dump.empty()) {
         State snapshot = {
             {"x", x},
@@ -311,6 +376,28 @@ void Run() {
       // Keep the running sum on device. Only reporting boundaries need
       // a host synchronization or a separate scalar collective.
       accumulate.Call<void, const T&, float, const T&>(loss, 1.f, total);
+      return loss;
+    };
+    for (int s = 0; s < steps; ++s) {
+      if (s == FLAGS_warmup) {
+        Sync(device);
+        impl->ResetMemPoolHighWatermarks(device);
+        begin = Clock::now();
+      }
+      auto [x, y] =
+          bench ? fixed
+                : data.Batch(&shard[(s % available) * batch], batch, device,
+                             FLAGS_augment ? &progress.augment : nullptr);
+      ++progress.step;
+      T loss;
+#ifdef USE_CUDA
+      if (FLAGS_cuda_graph && s > 0) {
+        loss = graph.Run(x, y, opt, step);
+      } else
+#endif
+      {
+        loss = step(x, y);
+      }
       if (FLAGS_log_interval > 0 &&
           ((s + 1) % FLAGS_log_interval == 0 || s == 0)) {
         if (group)
@@ -334,6 +421,15 @@ void Run() {
     float average = ScalarValue(total) / steps;
     CHECK(std::isfinite(average));
     progress.epoch = epoch + 1;
+#ifdef USE_CUDA
+    if (FLAGS_cuda_graph) {
+      size_t bytes = 0;
+      CUDA_CHECK(cudaDeviceGetGraphMemAttribute(
+          device.index(), cudaGraphMemAttrUsedMemHigh, &bytes));
+      std::cout << "cuda_graph=1 graph_peak_mib=" << (bytes / (1024 * 1024))
+                << std::endl;
+    }
+#endif
     if (!id)
       std::cout << "train epoch=" << progress.epoch << " step=" << progress.step
                 << " lr=" << lr << " loss=" << average

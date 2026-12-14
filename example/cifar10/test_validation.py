@@ -1,14 +1,16 @@
 """Local tests for the offline readers and sampler checks. No GPU required."""
 
+import csv
 import tempfile
 import unittest
 from pathlib import Path
 
 import torch
 
-from check_ddp import check_indices
+from check_ddp import check_indices, check_updates
 from reference import read_dump, stats
 from summarize import parse
+from verify_ddp import rates
 
 
 class ValidationTest(unittest.TestCase):
@@ -43,6 +45,63 @@ class ValidationTest(unittest.TestCase):
             with self.subTest(payload=payload), self.assertRaises(ValueError):
                 path.write_bytes(payload)
                 read_dump(path)
+
+    def test_update_checks_skip_only_rank_local_buffers(self):
+        state = {
+            "w": torch.ones(2),
+            "velocity.w": torch.zeros(2),
+            "bn.running_mean": torch.ones(1),
+        }
+        local = state | {"bn.running_mean": torch.zeros(1)}
+        check_updates([state, local], {"grad.w"})
+        for key in ("w", "velocity.w"):
+            for value in (2.0, float("nan")):
+                with self.subTest(key=key, value=value), self.assertRaises(ValueError):
+                    bad = local | {key: torch.full((2,), value)}
+                    check_updates([state, bad], {"grad.w"})
+
+    def test_scaling_requires_matched_global_batch_and_complete_repeats(self):
+        path = self.root / "speed.csv"
+        records = [
+            dict(
+                model=model,
+                device="cuda",
+                ranks=2,
+                batch=128,
+                repeat=i,
+                cuda_graph=False,
+                warmup=10,
+                steps=40,
+                lr=0.001,
+                cxx_img_s=rate,
+                cxx_mean_loss=1.5,
+            )
+            for model in ("resnet18", "mobilenetv2")
+            for i, rate in enumerate((100, 99, 500))
+        ]
+
+        def write(rows):
+            with path.open("w", newline="") as stream:
+                writer = csv.DictWriter(stream, fieldnames=records[0])
+                writer.writeheader()
+                writer.writerows(rows)
+
+        write(records)
+        self.assertEqual(rates(path, 2, 128), {"resnet18": 100, "mobilenetv2": 100})
+        for change in (
+            dict(batch=64),
+            dict(ranks=1),
+            dict(repeat=1),
+            dict(cuda_graph=True),
+            dict(cxx_img_s="nan"),
+            dict(cxx_mean_loss="inf"),
+        ):
+            write([records[0] | change, *records[1:]])
+            with self.subTest(change), self.assertRaises(ValueError):
+                rates(path, 2, 128)
+        write(records[:-1])
+        with self.assertRaises(ValueError):
+            rates(path, 2, 128)
 
     def test_gradient_norm_uses_reference(self):
         a, b = torch.tensor([6.0, 8.0]), torch.tensor([3.0, 4.0])

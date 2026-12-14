@@ -18,7 +18,14 @@ def main():
     parser.add_argument("--steps", type=int, default=20)
     parser.add_argument("--warmup", type=int, default=5)
     parser.add_argument("--repeats", type=int, default=3)
+    parser.add_argument(
+        "--after-graph",
+        action="store_true",
+        help="Enable CUDA graph replay for the second binary",
+    )
     args = parser.parse_args()
+    if args.after_graph and (args.device != "cuda" or args.steps + args.warmup < 2):
+        parser.error("--after-graph requires CUDA and at least two updates")
     if args.repeats <= 0 or args.steps <= 0 or args.warmup < 0:
         parser.error("invalid benchmark length")
     args.out.parent.mkdir(parents=True, exist_ok=True)
@@ -36,6 +43,8 @@ def main():
                 "images_per_second",
                 "loss",
                 "peak_mb",
+                "cuda_graph",
+                "graph_peak_mib",
             ]
         )
         for model in ("resnet18", "mobilenetv2"):
@@ -43,6 +52,7 @@ def main():
             rates = {v: [] for v, _ in variants}
             for rep in range(args.repeats):
                 for version, binary in variants:
+                    graph = args.after_graph and version == "after"
                     log = subprocess.check_output(
                         [
                             binary,
@@ -56,7 +66,8 @@ def main():
                             "--eval_batches=-1",
                             "--log_interval=0",
                             "--lr=0.001",
-                        ],
+                        ]
+                        + (["--cuda_graph"] if graph else []),
                         text=True,
                     )
                     line = next(
@@ -66,6 +77,13 @@ def main():
                     )
                     metrics = dict(word.split("=", 1) for word in line.split()[1:])
                     rate = float(metrics["images_per_second"])
+                    peaks = [
+                        s.split("graph_peak_mib=")[1]
+                        for s in log.splitlines()
+                        if "graph_peak_mib=" in s
+                    ]
+                    if graph and len(peaks) != 1:
+                        raise RuntimeError("missing graph execution")
                     writer.writerow(
                         [
                             model,
@@ -78,6 +96,8 @@ def main():
                             rate,
                             metrics["loss"],
                             metrics["peak_mb"],
+                            graph,
+                            peaks[0] if peaks else None,
                         ]
                     )
                     out.flush()

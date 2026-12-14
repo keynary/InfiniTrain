@@ -105,6 +105,36 @@ python example/cifar10/compare_runs.py --device cuda --data "$DATA" \
 
 基准脚本固定相同的设备端批次、初始权重、FP32 和优化器，默认批量 32、64、128、256，计时包含前向、反向、清梯度和优化器。两端在计时边界同步。对照脚本交替运行两个版本，包含真实样本选择、增强和传输，报告各自的中位吞吐。显存池高水位与 PyTorch 分配器统计口径有差异。运行时记录确定性设置，避免混用不同条件的计时。
 
+### 单卡 CUDA Graph
+
+训练命令增加 `--cuda_graph` 即可启用。默认关闭。这个选项适合调度开销占比较大的小批量训练。每轮先执行一次普通更新，第二步录制并回放完整的前向、反向、SGD 和损失累加。后续每步将新图像和标签复制到固定地址再回放。学习率按值录入，每轮重新录制。普通训练默认计入录制时间。仅支持每轮至少两步的单卡 CUDA 训练，不支持 DDP、逐步导出或单独推理。
+
+```bash
+python example/cifar10/check_resume.py --device cuda --binary build/gpu/cifar10 \
+  --data "$DATA" --batch 32 --cuda-graph
+python example/cifar10/benchmark.py --binary build/gpu/cifar10 --device cuda \
+  --data "$DATA" --warmup 10 --steps 40 --repeat 3 --batches 32 128 \
+  --cuda-graph --output "$OUT/graph.csv"
+python example/cifar10/compare_runs.py --device cuda --data "$DATA" \
+  --before build/gpu/cifar10 --after build/gpu/cifar10 --after-graph \
+  --batch 32 --warmup 10 --steps 50 --repeats 3 --out "$OUT/pipeline.csv"
+python example/cifar10/summarize.py "$OUT/graph.csv"
+```
+
+恢复测试使用确定性卷积，比较连续普通训练与分两次启动的回放训练，逐步核对学习率、损失、评估结果、采样顺序和完整检查点。固定批次基准里的 `--cuda-graph` 同时启用 PyTorch 和 InfiniTrain 的回放，预热至少三步。端到端对照里的 `--after-graph` 只对后一个程序启用回放。预热设为 0 可计入首次录制成本。图分配器峰值 `graph_peak_mib` 与常规内存池峰值分别统计，二者的峰值可能出现在不同时刻。
+
+### 同机双卡
+
+用 `verify_ddp.py` 依次验证两套模型。输出目录必须是新目录。脚本核实两张卡的 UUID，校验各 rank 的数据与同步梯度、更新后的权重和动量。随后运行两轮各五步的确定性恢复测试，每轮在 rank 0 评估全部 10,000 张测试图片，比较每个 rank 的采样索引和检查点。短程训练的准确率只用于核对恢复行为。最后按相同全局批量测普通单卡和双卡各三次，预热 10 步、计时 40 步，生成 `scaling.csv`。在其他型号的双卡上运行时去掉 `--require-5090`。
+
+```bash
+CUDA_VISIBLE_DEVICES=0,1 python example/cifar10/verify_ddp.py --require-5090 \
+  --launcher build/gpu/infini_run --binary build/gpu/cifar10 --data "$DATA" \
+  --batch 128 --output "$OUT/ddp-suite"
+```
+
+也可单独启动双卡训练或检查一批梯度。
+
 ```bash
 export CUDA_VISIBLE_DEVICES=0,1
 build/gpu/infini_run --nproc_per_node=2 build/gpu/cifar10 \

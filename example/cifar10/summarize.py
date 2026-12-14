@@ -1,4 +1,4 @@
-"""Validate complete training logs, export raw epoch metrics and a schema-2 plot input."""
+"""Summarize a single throughput CSV or validate and export complete training logs."""
 
 import argparse
 import csv
@@ -125,9 +125,14 @@ def main():
     parser.add_argument("root", type=Path)
     parser.add_argument("--epochs", type=int, default=20)
     parser.add_argument("--batch", type=int, default=128)
-    parser.add_argument("--seed", type=int, required=True)
+    parser.add_argument("--seed", type=int, help="Required for training logs")
     args = parser.parse_args()
     root = args.root
+    if root.is_file() and root.suffix == ".csv":
+        summarize_rates(root)
+        return
+    if args.seed is None:
+        parser.error("--seed is required when summarizing training logs")
     records = {
         name: parse(root / f"{key}.train", key, args.epochs, args.batch)
         for key, name in MODELS.items()
@@ -161,27 +166,35 @@ def main():
     ):
         if not (root / file).exists():
             continue
-        with (root / file).open() as f:
-            rows = list(csv.DictReader(f))
-        for model, batch in sorted(
-            {(r["model"], r["batch"]) for r in rows}, key=lambda p: (p[0], int(p[1]))
-        ):
-            group = [r for r in rows if r["model"] == model and r["batch"] == batch]
-            if "version" in group[0]:
-                a, b = [
-                    statistics.median(
-                        float(r["images_per_second"])
-                        for r in group
-                        if r["version"] == v
-                    )
-                    for v in ("after", "before")
-                ]
-            else:
-                a, b = [
-                    statistics.median(float(r[k]) for r in group)
-                    for k in ("cxx_img_s", "torch_img_s")
-                ]
-            print(f"{file} {model} batch {batch} · {a:.2f} / {b:.2f} = {a/b:.4f}")
+        summarize_rates(root / file)
+
+
+def summarize_rates(path):
+    with path.open() as f:
+        rows = list(csv.DictReader(f))
+    if not rows:
+        raise ValueError(f"no benchmark data in {path}")
+    for model, batch in sorted(
+        {(r["model"], r["batch"]) for r in rows}, key=lambda p: (p[0], int(p[1]))
+    ):
+        group = [r for r in rows if r["model"] == model and r["batch"] == batch]
+        if "version" in group[0]:
+            a, b = [
+                statistics.median(
+                    float(r["images_per_second"]) for r in group if r["version"] == v
+                )
+                for v in ("after", "before")
+            ]
+        else:
+            if all(not r["torch_img_s"] for r in group):
+                rate = statistics.median(float(r["cxx_img_s"]) for r in group)
+                print(f"{path.name} {model} batch {batch} · {rate:.2f} images/s")
+                continue
+            a, b = [
+                statistics.median(float(r[k]) for r in group)
+                for k in ("cxx_img_s", "torch_img_s")
+            ]
+        print(f"{path.name} {model} batch {batch} · {a:.2f} / {b:.2f} = {a/b:.4f}")
 
 
 if __name__ == "__main__":

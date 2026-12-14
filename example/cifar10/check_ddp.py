@@ -14,16 +14,28 @@ import torch
 from reference import read_dump
 
 
-def check_indices(root, world, batch):
+def check_indices(root, world, batch, epoch=1):
     shards = []
     for rank in range(world):
-        path = root / f"rank{rank}-1.txt"
+        path = root / f"rank{rank}-{epoch}.txt"
         ids = list(map(int, path.read_text().split()))
         if len(ids) != batch // world or any(i < 0 or i >= 50000 for i in ids):
             raise ValueError(f"invalid indices in {path}")
         shards.extend(ids)
     if len(set(shards)) != batch:
         raise ValueError("overlap between ranks or duplicate samples")
+
+
+def check_updates(states, gradients):
+    # BN's running estimates are rank-local. Parameters and momentum are not.
+    for grad in gradients:
+        param = grad.removeprefix("grad.")
+        for key in (param, "velocity." + param):
+            first = states[0][key]
+            if not torch.isfinite(first).all() or any(
+                not torch.equal(first, state[key]) for state in states[1:]
+            ):
+                raise ValueError(f"nonfinite or unsynchronized update for {key}")
 
 
 def compare(output, world, batch):
@@ -66,6 +78,11 @@ def compare(output, world, batch):
     print(f"{batch} disjoint samples, {len(names)} tensors, worst max_abs={worst}")
     if worst > 1e-5:
         raise ValueError("gradient comparison failed")
+    check_updates(
+        [read_dump(output / f"ddp/rank{rank}/1-after.bin") for rank in range(world)],
+        names,
+    )
+    print("rank parameters and momentum identical after SGD")
 
 
 def main():

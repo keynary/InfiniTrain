@@ -13,24 +13,44 @@ import torch
 from reference import load_model, read_dump
 
 
-def torch_run(root, device, lr, warmup, steps):
+def torch_run(root, device, lr, warmup, steps, graph=False):
     model, opt, _ = load_model(root, device)
     batch = read_dump(root / "batch.bin")
     x, y = batch["x"].to(device), batch["y"].to(device)
     model.train()
     opt.param_groups[0]["lr"] = lr
     total = torch.zeros((), device=device)
-    for step in range(warmup + steps):
-        if step == warmup:
-            if device == "cuda":
-                torch.cuda.synchronize()
-                torch.cuda.reset_peak_memory_stats()
-            start = time.perf_counter()
+
+    def update():
         opt.zero_grad(set_to_none=True)
         loss = torch.nn.functional.cross_entropy(model(x), y)
         loss.backward()
         opt.step()
         total.add_(loss.detach())
+
+    if graph:
+        # A real warmup update initializes all optimizer and library state.
+        stream = torch.cuda.Stream()
+        stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(stream):
+            update()
+        torch.cuda.current_stream().wait_stream(stream)
+        captured = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(captured, stream=stream):
+            update()
+        for _ in range(warmup - 1):
+            captured.replay()
+        advance = captured.replay
+    else:
+        for _ in range(warmup):
+            update()
+        advance = update
+    if device == "cuda":
+        torch.cuda.synchronize()
+        torch.cuda.reset_peak_memory_stats()
+    start = time.perf_counter()
+    for _ in range(steps):
+        advance()
     if device == "cuda":
         torch.cuda.synchronize()
     elapsed = time.perf_counter() - start
@@ -55,16 +75,33 @@ def run(args, model, batch, root, repeat):
         f"--benchmark={root}",
         f"--lr={args.lr}",
     ]
+    if args.cuda_graph:
+        command.append("--cuda_graph")
     if args.ranks > 1:
         command = [args.launcher, f"--nproc_per_node={args.ranks}"] + command
     log = subprocess.check_output(command, text=True)
     metrics = next(line for line in log.splitlines() if line.startswith("train epoch="))
     metrics = dict(word.split("=", 1) for word in metrics.split()[1:])
+    peaks = [
+        line.split("graph_peak_mib=")[1]
+        for line in log.splitlines()
+        if "graph_peak_mib=" in line
+    ]
+    if (
+        len(peaks) != int(args.cuda_graph)
+        or int(metrics["measured_steps"]) != args.steps
+    ):
+        raise RuntimeError("unexpected capture mode or number of timed steps")
     rate = float(metrics["images_per_second"])
     reference = peak = mean_loss = None
     if args.ranks == 1:
         reference, peak, mean_loss = torch_run(
-            root / "rank0", args.device, args.lr, args.warmup, args.steps
+            root / "rank0",
+            args.device,
+            args.lr,
+            args.warmup,
+            args.steps,
+            args.cuda_graph,
         )
     return dict(
         model=model,
@@ -72,6 +109,7 @@ def run(args, model, batch, root, repeat):
         ranks=args.ranks,
         batch=batch,
         repeat=repeat,
+        cuda_graph=args.cuda_graph,
         warmup=args.warmup,
         steps=args.steps,
         lr=args.lr,
@@ -81,6 +119,7 @@ def run(args, model, batch, root, repeat):
         cxx_ms=batch * 1e3 / rate,
         torch_ms=batch * 1e3 / reference if reference else None,
         cxx_peak_mib=metrics["peak_mb"] if args.device == "cuda" else None,
+        cxx_graph_peak_mib=peaks[0] if peaks else None,
         torch_peak_mib=peak,
         cxx_mean_loss=float(metrics["loss"]),
         torch_mean_loss=mean_loss,
@@ -102,11 +141,22 @@ def main():
     parser.add_argument("--ranks", type=int, default=1)
     parser.add_argument("--launcher", type=Path)
     parser.add_argument(
+        "--cuda-graph",
+        action="store_true",
+        help="Capture and replay the full SGD step in both runtimes",
+    )
+    parser.add_argument(
         "--cpu-im2col",
         action="store_true",
         help="Use the ATen CPU convolution path for the im2col comparison",
     )
     args = parser.parse_args()
+    if args.cuda_graph and (
+        args.device != "cuda" or args.ranks != 1 or args.warmup < 3
+    ):
+        parser.error(
+            "--cuda-graph requires a single CUDA device and at least three warmup steps"
+        )
     if args.cpu_im2col:
         if args.device != "cpu":
             parser.error("--cpu-im2col requires CPU")
