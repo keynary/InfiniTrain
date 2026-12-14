@@ -182,9 +182,14 @@ void Convolution(cudnnHandle_t handle, cudaStream_t stream, Call& a) {
   if (!plan) plan = std::make_unique<Plan>(handle, a, out);
   auto& p = *plan;
   if (a.dy) p.Backward(handle);
-  const bool direct_filter = a.dw && Deterministic() && a.spec.groups == d[1] &&
-                             o[1] == d[1] && a.spec.kernel == 3 &&
-                             a.spec.padding == 1;
+  // Winograd transforms introduce extra rounding even when the inputs and
+  // gradients are all ones. Keep direct accumulation for these depthwise
+  // weight gradients without changing the other convolution algorithms.
+  const bool direct_filter =
+      a.dw && a.spec.groups == d[1] && o[1] == d[1] && a.spec.kernel == 3 &&
+      a.spec.padding == 1 &&
+      (Deterministic() ||
+       p.filter.algo == CUDNN_CONVOLUTION_BWD_FILTER_ALGO_WINOGRAD_NONFUSED);
   size_t bytes = a.dy ? std::max(a.dw && !direct_filter ? p.filter.memory : 0,
                                  a.dx ? p.data.memory : 0)
                       : p.fwd.memory;

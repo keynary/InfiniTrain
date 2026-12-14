@@ -1,4 +1,6 @@
+#include <cstdint>
 #include <functional>
+#include <map>
 #include <memory>
 #include <numeric>
 #include <vector>
@@ -16,7 +18,74 @@
 #include "infini_train/src/core/runtime/cuda/cuda_runtime_common.h"
 #include "infini_train/src/kernels/cuda/common/gemm.cuh"
 
+#include <cublasLt.h>
+
 namespace infini_train::kernels::cuda {
+namespace {
+struct LtHandle {
+  cublasLtHandle_t value;
+  LtHandle() { CUBLAS_CHECK(cublasLtCreate(&value)); }
+  LtHandle(const LtHandle &) = delete;
+  LtHandle &operator=(const LtHandle &) = delete;
+  ~LtHandle() { cublasLtDestroy(value); }
+};
+
+// Column-major Y[classes,batch] = W^T X + bias. A fused epilogue avoids a
+// separate broadcast and adds the bias after reducing the split-K products.
+bool TryNarrowLinear(int device, cudaStream_t stream, int64_t batch,
+                     int64_t features, int64_t classes, const void *weight,
+                     const void *input, const void *bias, void *output) {
+  // The default heuristic assumes 256-byte-aligned matrix base addresses.
+  for (const auto *ptr :
+       {weight, input, bias, static_cast<const void *>(output)})
+    if (reinterpret_cast<uintptr_t>(ptr) % 256) return false;
+
+  static thread_local std::map<int, LtHandle> handles;
+  auto handle = handles[device].value;
+  cublasLtMatrixLayoutOpaque_t w, x, y;
+  CUBLAS_CHECK(
+      cublasLtMatrixLayoutInit(&w, CUDA_R_32F, features, classes, features));
+  CUBLAS_CHECK(
+      cublasLtMatrixLayoutInit(&x, CUDA_R_32F, features, batch, features));
+  CUBLAS_CHECK(
+      cublasLtMatrixLayoutInit(&y, CUDA_R_32F, classes, batch, classes));
+  cublasLtMatmulDescOpaque_t op;
+  CUBLAS_CHECK(cublasLtMatmulDescInit(&op, CUBLAS_COMPUTE_32F, CUDA_R_32F));
+  const auto transpose = CUBLAS_OP_T;
+  const auto epilogue = CUBLASLT_EPILOGUE_BIAS;
+  CUBLAS_CHECK(cublasLtMatmulDescSetAttribute(&op, CUBLASLT_MATMUL_DESC_TRANSA,
+                                              &transpose, sizeof(transpose)));
+  CUBLAS_CHECK(cublasLtMatmulDescSetAttribute(
+      &op, CUBLASLT_MATMUL_DESC_EPILOGUE, &epilogue, sizeof(epilogue)));
+  CUBLAS_CHECK(cublasLtMatmulDescSetAttribute(
+      &op, CUBLASLT_MATMUL_DESC_BIAS_POINTER, &bias, sizeof(bias)));
+
+  cublasLtMatmulPreferenceOpaque_t pref;
+  CUBLAS_CHECK(cublasLtMatmulPreferenceInit(&pref));
+  constexpr uint64_t kWorkspaceLimit = 1 << 20;
+  CUBLAS_CHECK(cublasLtMatmulPreferenceSetAttribute(
+      &pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &kWorkspaceLimit,
+      sizeof(kWorkspaceLimit)));
+  cublasLtMatmulHeuristicResult_t result{};
+  int count = 0;
+  auto code = cublasLtMatmulAlgoGetHeuristic(handle, &op, &w, &x, &y, &y, &pref,
+                                             1, &result, &count);
+  if (code == CUBLAS_STATUS_NOT_SUPPORTED) return false;
+  CUBLAS_CHECK(code);
+  if (!count || result.state != CUBLAS_STATUS_SUCCESS) return false;
+  void *scratch = nullptr;
+  if (result.workspaceSize)
+    CUDA_CHECK(cudaMallocAsync(&scratch, result.workspaceSize, stream));
+  constexpr float kOne = 1.f, kZero = 0.f;
+  code = cublasLtMatmul(handle, &op, &kOne, weight, &w, input, &x, &kZero,
+                        output, &y, output, &y, &result.algo, scratch,
+                        result.workspaceSize, stream);
+  if (scratch) CUDA_CHECK(cudaFreeAsync(scratch, stream));
+  if (code == CUBLAS_STATUS_NOT_SUPPORTED) return false;
+  CUBLAS_CHECK(code);
+  return true;
+}
+}  // namespace
 
 template <typename T>
 __global__ void BiasCopyKernel(T *output, const T *bias, int bs,
@@ -78,6 +147,12 @@ std::shared_ptr<Tensor> LinearForward(const std::shared_ptr<Tensor> &input,
   if (bias) {
     CHECK_EQ(bias->Dims().size(), 1);
     CHECK_EQ(bias->Dims()[0], out_features);
+    if (transpose && bs > 1 && out_features > 0 && out_features <= 32 &&
+        in_features > 0 && dtype == DataType::kFLOAT32 &&
+        TryNarrowLinear(device.index(), cuda_stream, bs, in_features,
+                        out_features, weight->DataPtr(), input->DataPtr(),
+                        bias->DataPtr(), output->DataPtr()))
+      return output;
     int threads_per_block = 256;
     int num_blocks =
         (bs * out_features + threads_per_block - 1) / threads_per_block;
