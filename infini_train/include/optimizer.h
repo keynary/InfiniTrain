@@ -82,6 +82,9 @@ class MomentumSGD final : public Optimizer {
  public:
   MomentumSGD(const NamedParameterList &params, float learning_rate,
               float momentum, float weight_decay);
+  // CUDA graph-safe FP16 loss scaling. Call after all DDP reductions.
+  // The caller owns and checkpoints a scalar and three FP32 counters.
+  void StepScaled(Tensor *scale, Tensor *tracker, int growth_interval);
   void Step() override;
   std::unordered_map<std::string, std::shared_ptr<Tensor>> StateDict()
       const override;

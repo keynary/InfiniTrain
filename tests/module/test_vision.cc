@@ -2,9 +2,11 @@
 #include <cstddef>
 #include <cstdint>
 #include <initializer_list>
+#include <limits>
 #include <memory>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "gtest/gtest.h"
@@ -175,6 +177,99 @@ TEST_P(VisionTest, ReluBoundsAndResidual) {
   y->Backward(Input(GetDevice(), {1, 5}, {1, 1, 1, 1, 1}));
   Expect(x->grad(), {0, 0, 2, 1, 1});
 }
+TEST_P(VisionTest, ScaledMomentumSkipsEveryParameterAndRecovers) {
+  auto dev = GetDevice();
+  if (!dev.IsCUDA()) GTEST_SKIP() << "Device-resident FP16 scaler";
+  // Overflow in a later launch group must also protect the first parameter.
+  NamedParameterList named;
+  for (int i = 0; i < 65; i++)
+    named.emplace_back(std::to_string(i), Input(dev, {1}, {2.f}));
+  optimizers::MomentumSGD step(named, 0.25f, 0.5f, 0.f);
+  auto scale = Input(dev, {}, {8.f}),
+       tracker = Input(dev, {3}, {0.f, 0.f, 0.f});
+  auto fill = [&](float g) {
+    for (auto& [name, p] : named) p->set_grad(Input(dev, {1}, {g}));
+  };
+  auto update = [&]() { step.StepScaled(scale.get(), tracker.get(), 2); };
+  auto velocity = step.StateDict().at("velocity.0");
+  fill(8.f);
+  update();
+  Expect(named[0].second, {1.75f});
+  Expect(velocity, {1.f});
+  Expect(tracker, {1.f, 0.f, 0.f});
+  fill(8.f);
+  named.back().second->grad()->Fill(std::numeric_limits<float>::infinity());
+  update();
+  Expect(named[0].second, {1.75f});
+  Expect(named.back().second, {1.75f});
+  Expect(velocity, {1.f});
+  Expect(scale, {4.f});
+  Expect(tracker, {0.f, 1.f, 0.f});
+  fill(4.f);
+  update();
+  fill(4.f);
+  update();
+  Expect(scale, {8.f});
+  Expect(tracker, {0.f, 1.f, 0.f});
+  Expect(velocity, {1.75f});
+  Expect(named.back().second, {0.9375f});
+}
+
+TEST_P(VisionTest, MixedDepthwiseAndResidual) {
+  auto dev = GetDevice();
+  if (!dev.IsCUDA()) GTEST_SKIP() << "Reduced-precision NHWC";
+  for (auto dtype : {DataType::kFLOAT16, DataType::kBFLOAT16}) {
+    nn::Conv2d layer(8, 8, 3, 1, 1, 8, false);
+    layer.To(dev);
+    layer.parameter("weight")->Fill(1.f);
+    auto input = Input(dev, {2, 4, 4, 8}, std::vector<float>(256, 1.f));
+    auto x = std::make_shared<Tensor>(input->To(dtype));
+    auto y = layer.Forward({x})[0]->Add(x);
+    EXPECT_EQ(y->Dtype(), dtype);
+    auto dy = std::make_shared<Tensor>(input->To(dtype));
+    y->Backward(dy);
+    std::vector<float> expected;
+    for (int i = 0; i < 32; ++i) {
+      const int h = i / 4 % 4, w = i % 4;
+      expected.insert(
+          expected.end(), 8,
+          1 + (h == 0 || h == 3 ? 2 : 3) * (w == 0 || w == 3 ? 2 : 3));
+    }
+    Expect(std::make_shared<Tensor>(y->To(DataType::kFLOAT32)), expected);
+    Expect(std::make_shared<Tensor>(x->grad()->To(DataType::kFLOAT32)),
+           expected);
+    expected.clear();
+    for (int i = 0; i < 72; ++i)
+      expected.push_back(2 * (i / 3 % 3 == 1 ? 4 : 3) * (i % 3 == 1 ? 4 : 3));
+    Expect(layer.parameter("weight")->grad(), expected);
+  }
+}
+
+TEST_P(VisionTest, FusedMixedBatchNormActivationAndGrad) {
+  auto dev = GetDevice();
+  if (!dev.IsCUDA()) GTEST_SKIP() << "Reduced-precision NHWC";
+  for (auto dtype : {DataType::kFLOAT16, DataType::kBFLOAT16}) {
+    nn::BatchNorm2d bn(4);
+    bn.To(dev);
+    bn.FuseTrainingReLU(true);
+    // Two channels saturate at 6, two channels remain linear.
+    auto gamma = Input(dev, {4}, {1.f, 8.f, 1.f, 8.f});
+    bn.parameter("weight")->CopyFrom(*gamma);
+    auto x = std::make_shared<Tensor>(
+        Input(dev, {1, 1, 2, 4}, {-1, -1, -1, -1, 1, 1, 1, 1})->To(dtype));
+    auto y = bn.Forward({x})[0];
+    Expect(std::make_shared<Tensor>(y->To(DataType::kFLOAT32)),
+           {0, 0, 0, 0, 1, 6, 1, 6});
+    auto dy = std::make_shared<Tensor>(
+        Input(dev, {1, 1, 2, 4}, std::vector<float>(8, 1.f))->To(dtype));
+    y->Backward(dy);
+    Expect(bn.parameter("weight")->grad(), {1, 0, 1, 0}, 1.e-4f);
+    Expect(bn.parameter("bias")->grad(), {1, 0, 1, 0});
+    Expect(std::make_shared<Tensor>(x->grad()->To(DataType::kFLOAT32)),
+           std::vector<float>(8, 0.f), 1.e-4f);
+  }
+}
+
 INFINI_TRAIN_REGISTER_TEST(VisionTest);
 }  // namespace
 }  // namespace infini_train

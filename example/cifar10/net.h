@@ -4,6 +4,7 @@
 #include <string>
 #include <vector>
 
+#include "infini_train/include/datatype.h"
 #include "infini_train/include/nn/modules/module.h"
 namespace infini_train {
 class Tensor;
@@ -13,7 +14,8 @@ namespace infini_train::cifar10 {
 // export.
 class Network final : public nn::Module {
  public:
-  Network(const std::string& model, unsigned seed);
+  Network(const std::string& model, unsigned seed,
+          DataType dtype = DataType::kFLOAT32);
   std::vector<std::shared_ptr<Tensor>> Forward(
       const std::vector<std::shared_ptr<Tensor>>& inputs) override;
   void Export(std::ostream& out) const;
@@ -31,6 +33,7 @@ class Network final : public nn::Module {
   int Residual(int input, int skip);
   int Resnet();
   int MobileNet();
+  DataType dtype_;
   std::vector<Node> nodes_;
   std::vector<int> uses_{0};
 };

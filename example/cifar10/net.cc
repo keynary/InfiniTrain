@@ -2,6 +2,7 @@
 
 #include <cmath>
 #include <cstddef>
+#include <cstdint>
 #include <initializer_list>
 #include <memory>
 #include <ostream>
@@ -13,6 +14,9 @@
 
 #include "glog/logging.h"
 
+#include "infini_train/include/datatype.h"
+#include "infini_train/include/device.h"
+#include "infini_train/include/dispatcher.h"
 #include "infini_train/include/nn/modules/linear.h"
 #include "infini_train/include/nn/modules/module.h"
 #include "infini_train/include/nn/modules/vision.h"
@@ -37,6 +41,11 @@ int Network::ConvBN(int input, int ci, int co, int k, int stride, int groups) {
   return Layer(std::make_shared<nn::BatchNorm2d>(co), "bn", conv, co, co);
 }
 int Network::Relu(int input, bool clipped) {
+  if (dtype_ != DataType::kFLOAT32 && nodes_.at(input - 1).op == "bn") {
+    auto layer = std::static_pointer_cast<nn::BatchNorm2d>(
+        modules_.at(nodes_[input - 1].name));
+    layer->FuseTrainingReLU(clipped);
+  }
   if (clipped) return Layer(std::make_shared<nn::ReLU6>(), "relu6", input);
   return Layer(std::make_shared<nn::ReLU>(), "relu", input);
 }
@@ -77,7 +86,8 @@ int Network::MobileNet() {
   }
   return Relu(ConvBN(x, ci, 1280, 1), true);
 }
-Network::Network(const std::string& model, unsigned seed) : Module(model) {
+Network::Network(const std::string& model, unsigned seed, DataType dtype)
+    : Module(model), dtype_(dtype) {
   CHECK(model == "resnet18" || model == "mobilenetv2");
   const bool mobile = model == "mobilenetv2";
   int x = mobile ? MobileNet() : Resnet();
@@ -103,10 +113,26 @@ std::vector<std::shared_ptr<Tensor>> Network::Forward(
   CHECK_EQ(inputs.size(), 1u);
   auto left = uses_;
   auto values = inputs;
+  const bool amp = IsTraining() && dtype_ != DataType::kFLOAT32;
+  if (amp) {
+    const auto& image = inputs[0];
+    auto dev = image->GetDevice();
+    CHECK(dev.type() == Device::DeviceType::kCUDA);
+    auto packed = std::make_shared<Tensor>(
+        std::vector<int64_t>{image->Dims()[0], image->Dims()[2],
+                             image->Dims()[3], 3},
+        dtype_, dev);
+    Dispatcher::Instance().Call<void>({dev.type(), "VisionInput"}, image.get(),
+                                      packed.get());
+    values[0] = packed;
+  }
   values.reserve(left.size());
   for (const auto& node : nodes_) {
     const auto& x = values[node.input];
-    if (node.skip >= 0) {
+    if (amp && (node.op == "relu" || node.op == "relu6") &&
+        nodes_.at(node.input - 1).op == "bn") {
+      values.push_back(x);
+    } else if (node.skip >= 0) {
       values.push_back(x->Add(values[node.skip]));
       if (--left[node.skip] == 0) values[node.skip].reset();
     } else

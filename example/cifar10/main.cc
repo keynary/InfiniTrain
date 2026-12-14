@@ -57,6 +57,12 @@
 DEFINE_bool(cuda_graph, false,
             "Replay a complete CUDA update after one eager step on a single "
             "GPU or two eager steps in DDP each epoch");
+DEFINE_double(grad_scaler_init_scale, 65536., "Initial FP16 loss scale");
+DEFINE_int32(grad_scaler_growth_interval, 2000,
+             "Finite updates before doubling the FP16 scale");
+DEFINE_string(
+    dtype, "float32",
+    "Training precision: float32, bfloat16 or float16 (CUDA only for AMP)");
 DEFINE_string(model, "resnet18", "resnet18 or mobilenetv2");
 DEFINE_bool(trace_layers, false,
             "Save the first training step's layer outputs under --dump");
@@ -64,6 +70,14 @@ DEFINE_string(benchmark, "",
               "Replay one resident batch and export its PyTorch inputs here");
 DEFINE_string(device, "cpu", "cpu or cuda");
 DEFINE_string(data, "cifar-10-batches-bin", "CIFAR-10 binary batch directory");
+DEFINE_int32(bench_image_size, 0,
+             "Use a resident square RGB batch filled with 0.25 and label 1, "
+             "for benchmarking only");
+DEFINE_int32(
+    eval_batch_size, 0,
+    "Evaluation batch size on rank zero, defaults to local train batch");
+DEFINE_int32(ddp_bucket_mb, 0,
+             "Gradient bucket target in MiB (0 uses the default)");
 DEFINE_int32(batch_size, 128, "Global batch size");
 DEFINE_int32(epochs, 20, "Cosine schedule horizon");
 DEFINE_int32(steps, 0, "Limit steps per epoch (0 runs the whole split)");
@@ -200,13 +214,18 @@ void Run() {
         FLAGS_eval_batches >= -1 && FLAGS_log_interval >= 0);
   CHECK(FLAGS_stop_after_epoch >= 0 && FLAGS_stop_after_epoch <= FLAGS_epochs);
   CHECK(!FLAGS_eval_only || (!FLAGS_resume.empty() && FLAGS_eval_batches >= 0));
-  const bool bench = !FLAGS_benchmark.empty();
+  CHECK(FLAGS_eval_batch_size >= 0 && FLAGS_eval_batch_size <= 10000);
+  CHECK(FLAGS_bench_image_size == 0 || FLAGS_bench_image_size == 32 ||
+        FLAGS_bench_image_size == 224);
+  const bool constant = FLAGS_bench_image_size > 0;
+  const bool bench = !FLAGS_benchmark.empty() || constant;
   if (bench) {
     CHECK(FLAGS_epochs == 1 && FLAGS_steps > 0 && FLAGS_save.empty() &&
           FLAGS_resume.empty() && FLAGS_dump.empty() && FLAGS_indices.empty() &&
           FLAGS_eval_batches == -1);
   }
   CHECK(world == 1 || FLAGS_device == "cuda");
+  CHECK(FLAGS_ddp_bucket_mb >= 0 && FLAGS_ddp_bucket_mb <= 1024);
   if (FLAGS_cuda_graph) {
     CHECK(FLAGS_device == "cuda" && FLAGS_dump.empty() && !FLAGS_eval_only)
         << "CUDA graph requires CUDA training without diagnostic dumps";
@@ -219,20 +238,51 @@ void Run() {
   core::DeviceGuard guard(device);
   auto* impl = core::GetDeviceGuardImpl(device.type());
   const int batch = FLAGS_batch_size / world;
+  if (FLAGS_bench_image_size == 224) CHECK_LE(batch, 128);
+  const int eval_batch = FLAGS_eval_batch_size ? FLAGS_eval_batch_size : batch;
   const std::string suffix = "rank" + std::to_string(id);
-  auto model = std::make_shared<Network>(FLAGS_model, FLAGS_seed);
+  CHECK(FLAGS_dtype == "float32" || FLAGS_dtype == "bfloat16" ||
+        FLAGS_dtype == "float16");
+  const auto dtype = FLAGS_dtype == "bfloat16"
+                         ? DataType::kBFLOAT16
+                         : (FLAGS_dtype == "float16" ? DataType::kFLOAT16
+                                                     : DataType::kFLOAT32);
+  if (dtype != DataType::kFLOAT32) {
+    CHECK(FLAGS_device == "cuda" && !FLAGS_trace_layers)
+        << "AMP requires CUDA and cannot trace fused layers";
+  }
+  auto model = std::make_shared<Network>(FLAGS_model, FLAGS_seed, dtype);
   model->To(device);
   auto params = model->NamedParameters();
   optimizers::MomentumSGD opt(params, FLAGS_lr, FLAGS_momentum,
                               FLAGS_weight_decay);
   State state = model->StateDict();
   state.merge(opt.StateDict());
+  T scale, tracker;
+  if (dtype == DataType::kFLOAT16) {
+    const float initial = static_cast<float>(FLAGS_grad_scaler_init_scale);
+    CHECK(std::isnormal(initial) && initial > 0 &&
+          FLAGS_grad_scaler_growth_interval > 0 &&
+          FLAGS_grad_scaler_growth_interval <= (1 << 24));
+    scale = std::make_shared<Tensor>(std::vector<int64_t>{}, DataType::kFLOAT32,
+                                     device);
+    tracker = std::make_shared<Tensor>(std::vector<int64_t>{3},
+                                       DataType::kFLOAT32, device);
+    scale->Fill(initial);
+    tracker->Fill(0.f);
+    state.emplace("amp.scale", scale);
+    state.emplace("amp.tracker", tracker);
+  }
   std::ostringstream settings;
   settings << std::setprecision(17) << FLAGS_model << " " << FLAGS_epochs << " "
            << FLAGS_batch_size << " " << FLAGS_steps << " " << FLAGS_seed << " "
            << FLAGS_augment << " " << FLAGS_synthetic << " " << FLAGS_lr << " "
            << FLAGS_momentum << " " << FLAGS_weight_decay << " " << world << " "
            << id;
+  if (dtype != DataType::kFLOAT32) settings << " " << FLAGS_dtype;
+  if (scale)
+    settings << " " << FLAGS_grad_scaler_init_scale << " "
+             << FLAGS_grad_scaler_growth_interval;
   Progress progress;
   progress.shuffle.seed(FLAGS_seed);
   progress.augment.seed(static_cast<unsigned>(FLAGS_seed) + 1 + id);
@@ -252,7 +302,7 @@ void Run() {
           });
     }
   }
-  if (!FLAGS_dump.empty() || bench) {
+  if (!FLAGS_dump.empty() || !FLAGS_benchmark.empty()) {
     dump = fs::path(bench ? FLAGS_benchmark : FLAGS_dump) / suffix;
     fs::create_directories(dump);
     std::ofstream topology(dump / "graph.txt");
@@ -264,14 +314,16 @@ void Run() {
   }
   std::cout << std::setprecision(9) << "model=" << FLAGS_model << " rank=" << id
             << " world=" << world << " device=" << device << " batch=" << batch
-            << " synthetic=" << FLAGS_synthetic << " augment=" << FLAGS_augment
-            << " resume_step=" << progress.step << std::endl;
+            << " synthetic=" << (FLAGS_synthetic || constant)
+            << " augment=" << (FLAGS_augment && !constant)
+            << " resume_step=" << progress.step << " dtype=" << FLAGS_dtype
+            << std::endl;
   std::unique_ptr<Dataset> test;
   if (id == 0 && FLAGS_eval_batches >= 0)
     test = std::make_unique<Dataset>(FLAGS_data, false,
-                                     FLAGS_synthetic ? batch : 0);
+                                     FLAGS_synthetic ? eval_batch : 0);
   if (FLAGS_eval_only) {
-    if (test) Evaluate(*model, *test, device, batch, progress.epoch, dump);
+    if (test) Evaluate(*model, *test, device, eval_batch, progress.epoch, dump);
     return;
   }
   std::shared_ptr<parallel::DistributedDataParallel> ddp;
@@ -282,12 +334,21 @@ void Run() {
     group = factory->GetOrCreate(
         parallel::GetDataParallelWithContextProcessGroupName(id),
         parallel::GetDataParallelWithContextGroupRanks(id));
-    ddp = std::make_shared<parallel::DistributedDataParallel>(
-        model, rank, parallel::DistributedDataParallelConfig{});
+    parallel::DistributedDataParallelConfig ddp_config;
+    // Smaller buckets let MobileNetV2 overlap its FP32 gradient traffic
+    // with the remaining reduced-precision backward kernels.
+    if (dtype != DataType::kFLOAT32) ddp_config.normal_bucket_cap_mb = 2;
+    if (FLAGS_ddp_bucket_mb > 0)
+      ddp_config.normal_bucket_cap_mb = FLAGS_ddp_bucket_mb;
+    ddp = std::make_shared<parallel::DistributedDataParallel>(model, rank,
+                                                              ddp_config);
     train = ddp;
+    if (!id)
+      std::cout << "ddp_bucket_mb=" << ddp_config.normal_bucket_cap_mb
+                << std::endl;
   }
   Dataset data(FLAGS_data, true,
-               FLAGS_synthetic
+               (FLAGS_synthetic || constant)
                    ? FLAGS_batch_size * std::min(16, 50000 / FLAGS_batch_size)
                    : 0);
   nn::CrossEntropyLoss criterion;
@@ -333,11 +394,25 @@ void Run() {
     }
     std::pair<T, T> fixed;
     if (bench) {
-      fixed = data.Batch(shard.data(), batch, device,
-                         FLAGS_augment ? &progress.augment : nullptr);
-      Save(dump / "batch.bin", {{"x", fixed.first}, {"y", fixed.second}});
+      if (constant) {
+        const int side = FLAGS_bench_image_size;
+        fixed.first =
+            std::make_shared<Tensor>(std::vector<int64_t>{batch, 3, side, side},
+                                     DataType::kFLOAT32, device);
+        fixed.second = std::make_shared<Tensor>(std::vector<int64_t>{batch},
+                                                DataType::kINT64, device);
+        fixed.first->Fill(0.25f);
+        fixed.second->Fill(int64_t{1});
+      } else {
+        fixed = data.Batch(shard.data(), batch, device,
+                           FLAGS_augment ? &progress.augment : nullptr);
+      }
+      if (!dump.empty())
+        Save(dump / "batch.bin", {{"x", fixed.first}, {"y", fixed.second}});
       dump.clear();
-      std::cout << "benchmark=resident_batch" << std::endl;
+      std::cout << "benchmark=resident_batch image_size="
+                << (constant ? FLAGS_bench_image_size : 32)
+                << " constant=" << constant << std::endl;
     }
     Clock::time_point begin;
     auto total = std::make_shared<Tensor>(std::vector<int64_t>{},
@@ -357,8 +432,14 @@ void Run() {
         trace = false;
       }
       auto loss = criterion.Forward({logits, y})[0];
-      loss->Backward();
+      loss->Backward(scale);
       if (ddp) ddp->FinishGradSync();
+      // Export unscaled gradients even for FP16.
+      if (scale)
+        opt.StepScaled(scale.get(), tracker.get(),
+                       FLAGS_grad_scaler_growth_interval);
+      else
+        opt.Step();
       const std::string stem =
           dump.empty() ? std::string() : std::to_string(progress.step);
       if (!dump.empty()) {
@@ -373,15 +454,27 @@ void Run() {
           snapshot.emplace("grad." + name, p->grad());
         Save(dump / (stem + ".bin"), snapshot);
       }
-      opt.Step();
       if (!dump.empty()) Save(dump / (stem + "-after.bin"), state);
       // Keep the running sum on device. Only reporting boundaries need
       // a host synchronization or a separate scalar collective.
       accumulate.Call<void, const T&, float, const T&>(loss, 1.f, total);
       return loss;
     };
+    float skipped_before = 0;
     for (int s = 0; s < steps; ++s) {
       if (s == FLAGS_warmup) {
+        if (tracker) {
+          auto host = tracker->To(Device());
+          Sync(device);
+          skipped_before = static_cast<const float*>(host.DataPtr())[1];
+        }
+        if (group && FLAGS_warmup > 0) {
+          auto ready = std::make_shared<Tensor>(std::vector<int64_t>{1},
+                                                DataType::kFLOAT32, device);
+          ready->Fill(1.f);
+          parallel::comm::AllReduce(ready, parallel::comm::ReduceOpType::kSum,
+                                    group);
+        }
         Sync(device);
         impl->ResetMemPoolHighWatermarks(device);
         begin = Clock::now();
@@ -432,6 +525,15 @@ void Run() {
                 << std::endl;
     }
 #endif
+    if (scale) {
+      auto host = tracker->To(Device());
+      float factor = ScalarValue(scale);
+      auto* counts = static_cast<const float*>(host.DataPtr());
+      std::cout << "scaler rank=" << id << " epoch=" << progress.epoch
+                << " scale=" << factor << " growth=" << counts[0]
+                << " skipped=" << counts[1]
+                << " timed_skipped=" << counts[1] - skipped_before << std::endl;
+    }
     if (!id)
       std::cout << "train epoch=" << progress.epoch << " step=" << progress.step
                 << " lr=" << lr << " loss=" << average
@@ -440,7 +542,7 @@ void Run() {
                 << (steps - FLAGS_warmup) * FLAGS_batch_size / seconds
                 << " peak_mb=" << used << " reserved_mb=" << reserved
                 << std::endl;
-    if (test) Evaluate(*model, *test, device, batch, progress.epoch, dump);
+    if (test) Evaluate(*model, *test, device, eval_batch, progress.epoch, dump);
     if (!FLAGS_save.empty())
       Save(fs::path(FLAGS_save) / (suffix + ".bin"), state, progress,
            settings.str());

@@ -27,6 +27,15 @@ def check_indices(root, world, batch, epoch=1):
 
 
 def check_updates(states, gradients):
+    if any("amp.scale" in state or "amp.tracker" in state for state in states):
+        for state in states:
+            if (
+                state["amp.tracker"].tolist() != [1.0, 0.0, 0.0]
+                or state["amp.scale"].item() != 128.0
+            ):
+                raise ValueError(
+                    "FP16 verification expects a successful unscaled update"
+                )
     # BN's running estimates are rank-local. Parameters and momentum are not.
     for grad in gradients:
         param = grad.removeprefix("grad.")
@@ -92,6 +101,9 @@ def main():
     parser.add_argument("--data", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--batch", type=int, default=128)
+    parser.add_argument(
+        "--dtype", choices=["float32", "bfloat16", "float16"], default="float32"
+    )
     parser.add_argument("--model", choices=["resnet18", "mobilenetv2"], required=True)
     args = parser.parse_args()
     world = 2
@@ -104,6 +116,7 @@ def main():
     cmd = [
         str(args.binary),
         f"--model={args.model}",
+        f"--dtype={args.dtype}",
         f"--data={args.data}",
         "--device=cuda",
         "--epochs=1",
@@ -111,6 +124,9 @@ def main():
         "--noaugment",
         "--eval_batches=-1",
     ]
+    if args.dtype == "float16":
+        # Keep both local gradients representable for the arithmetic check.
+        cmd.append("--grad_scaler_init_scale=128")
     env = dict(
         os.environ,
         INFINITRAIN_CUDNN_DETERMINISTIC="1",

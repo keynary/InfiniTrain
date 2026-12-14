@@ -8,13 +8,24 @@ import subprocess
 import tempfile
 
 
-def run(binary, data, model, device, root, graph=False, launcher=None, batch=8):
+def run(
+    binary,
+    data,
+    model,
+    device,
+    root,
+    graph=False,
+    launcher=None,
+    batch=8,
+    dtype="float32",
+):
     steps = 5 if graph or launcher else 2
     ranks = 2 if launcher else 1
     base = [
         binary,
         f"--device={device}",
         f"--model={model}",
+        f"--dtype={dtype}",
         f"--data={data}",
         "--epochs=2",
         f"--steps={steps}",
@@ -23,6 +34,11 @@ def run(binary, data, model, device, root, graph=False, launcher=None, batch=8):
         "--lr=0.001",
         "--eval_batches=0" if launcher else "--eval_batches=1",
     ]
+    if dtype == "float16":
+        # Exercise growth and restore the scaler across an epoch boundary.
+        base.extend(
+            ["--grad_scaler_growth_interval=3", "--grad_scaler_init_scale=1024"]
+        )
     if launcher:
         base = [launcher, "--nproc_per_node=2"] + base
 
@@ -109,6 +125,9 @@ def main():
     parser.add_argument("--data", type=Path, required=True)
     parser.add_argument("--launcher", type=Path, help="Run with two local CUDA ranks")
     parser.add_argument("--batch", type=int, default=8)
+    parser.add_argument(
+        "--dtype", choices=["float32", "bfloat16", "float16"], default="float32"
+    )
     parser.add_argument("--device", choices=["cpu", "cuda"], default="cpu")
     parser.add_argument("--models", nargs="+", default=["resnet18", "mobilenetv2"])
     parser.add_argument(
@@ -117,6 +136,8 @@ def main():
         help="Compare split graph execution to uninterrupted eager training",
     )
     args = parser.parse_args()
+    if args.dtype != "float32" and args.device != "cuda":
+        parser.error("mixed precision requires CUDA")
     if args.cuda_graph and args.device != "cuda":
         parser.error("--cuda-graph requires --device cuda")
     if not 0 < args.batch <= 50000 // (5 if args.cuda_graph or args.launcher else 2):
@@ -134,6 +155,7 @@ def main():
                 args.cuda_graph,
                 args.launcher,
                 args.batch,
+                args.dtype,
             )
 
 

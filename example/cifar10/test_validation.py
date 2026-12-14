@@ -7,6 +7,7 @@ from pathlib import Path
 
 import torch
 
+from benchmark_amp import parse as parse_amp, summarize as summarize_amp
 from check_ddp import check_indices, check_updates
 from reference import read_dump, stats
 from summarize import parse
@@ -18,6 +19,65 @@ class ValidationTest(unittest.TestCase):
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
         self.root = Path(folder.name)
+
+    def test_amp_metrics_exclude_skips_and_require_rank_agreement(self):
+        lines = [
+            f"model=mobilenetv2 rank={rank} world=2 batch=128 synthetic=1 augment=0 resume_step=0 dtype=float16"
+            for rank in (0, 1)
+        ]
+        lines += [
+            "benchmark=resident_batch image_size=32 constant=1",
+            "cuda_graph=1 graph_peak_mib=832",
+        ] * 2
+        lines += [
+            f"scaler rank={rank} epoch=1 scale=1024 growth=19 skipped=6 timed_skipped=1"
+            for rank in (0, 1)
+        ]
+        lines.append(
+            "train epoch=1 step=25 measured_steps=20 seconds=0.1 loss=0.7 images_per_second=51200 peak_mb=32"
+        )
+        log = "\n".join(lines)
+
+        def read(data):
+            return parse_amp(
+                data,
+                model="mobilenetv2",
+                dtype="float16",
+                ranks=2,
+                batch=128,
+                graph=True,
+                steps=20,
+                warmup=5,
+                constant=True,
+                side=32,
+            )
+
+        row = read(log)
+        self.assertEqual(row["images_s"], 51200)
+        self.assertEqual(row["update_images_s"], 48640)
+        for broken in (
+            log.replace("growth=19", "growth=18", 1),
+            log.replace("scale=1024", "scale=0"),
+            log.replace("skipped=1", "skipped=0"),
+            log.replace("51200", "50000"),
+            log.replace("rank=1 world", "rank=0 world"),
+            log.replace("batch=128", "batch=64"),
+            log.replace("constant=1", "constant=0"),
+            log.replace("loss=0.7", "loss=nan"),
+        ):
+            with self.subTest(log=broken), self.assertRaises(ValueError):
+                read(broken)
+        single = row | dict(
+            ranks=1, global_batch=128, repeat=0, images_s=25600, update_images_s=25600
+        )
+        double = row | dict(repeat=0)
+        comparison = summarize_amp([single, double], 1)
+        self.assertEqual(comparison["speedup"], 2)
+        self.assertAlmostEqual(comparison["update_speedup"], 1.9)
+        with self.assertRaises(ValueError):
+            summarize_amp([single, double | dict(dtype="bfloat16")], 1)
+        with self.assertRaises(ValueError):
+            summarize_amp([single, double], 2)
 
     def test_sampler_checks_overlap_and_duplicates(self):
         a, b = self.root / "rank0-1.txt", self.root / "rank1-1.txt"

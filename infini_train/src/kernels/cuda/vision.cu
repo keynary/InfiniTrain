@@ -42,6 +42,16 @@ struct Handle {
   Handle() { Check(cudnnCreate(&value)); }
   ~Handle() { cudnnDestroy(value); }
 };
+cudnnDataType_t Type(Tensor* t) {
+  switch (t->Dtype()) {
+    case DataType::kBFLOAT16:
+      return CUDNN_DATA_BFLOAT16;
+    case DataType::kFLOAT16:
+      return CUDNN_DATA_HALF;
+    default:
+      return CUDNN_DATA_FLOAT;
+  }
+}
 struct TensorDesc {
   cudnnTensorDescriptor_t desc;
   TensorDesc(int n, int c, int h, int w) {
@@ -49,8 +59,14 @@ struct TensorDesc {
     Check(cudnnSetTensor4dDescriptor(desc, CUDNN_TENSOR_NCHW, CUDNN_DATA_FLOAT,
                                      n, c, h, w));
   }
-  explicit TensorDesc(Tensor* t)
-      : TensorDesc(t->Dims()[0], t->Dims()[1], t->Dims()[2], t->Dims()[3]) {}
+  explicit TensorDesc(Tensor* t) {
+    const auto& d = t->Dims();
+    bool mixed = Type(t) != CUDNN_DATA_FLOAT;
+    Check(cudnnCreateTensorDescriptor(&desc));
+    Check(cudnnSetTensor4dDescriptor(
+        desc, mixed ? CUDNN_TENSOR_NHWC : CUDNN_TENSOR_NCHW, Type(t), d[0],
+        d[mixed ? 3 : 1], d[mixed ? 1 : 2], d[mixed ? 2 : 3]));
+  }
   ~TensorDesc() { cudnnDestroyTensorDescriptor(desc); }
   operator cudnnTensorDescriptor_t() const { return desc; }
 };
@@ -64,15 +80,16 @@ bool Deterministic() {
 }
 
 template <typename Perf>
-Perf Pick(Perf* options, int count, size_t max_bytes = 256u * 1024 * 1024) {
+Perf Pick(Perf* options, int count, bool mixed,
+          size_t max_bytes = 256u * 1024 * 1024) {
   for (int i = 0; i < count; ++i) {
     const auto& p = options[i];
     if (Deterministic() && p.determinism != CUDNN_DETERMINISTIC) continue;
     if (p.status == CUDNN_STATUS_SUCCESS && p.memory <= max_bytes &&
-        p.mathType == CUDNN_FMA_MATH)
+        (mixed || p.mathType == CUDNN_FMA_MATH))
       return p;
   }
-  LOG(FATAL) << "No FP32 convolution algorithm within workspace limit";
+  LOG(FATAL) << "No convolution algorithm within workspace limit";
   return {};
 }
 struct Plan {
@@ -83,39 +100,76 @@ struct Plan {
   cudnnConvolutionBwdFilterAlgoPerf_t filter{};
   cudnnConvolutionBwdDataAlgoPerf_t data{};
   bool have_backward = false;
+  bool mixed;
+  bool rgb;
   Plan(cudnnHandle_t handle, Call& a, Tensor* out)
-      : x(a.x), y(out), b(1, out->Dims()[1], 1, 1) {
+      : x(a.x),
+        y(out),
+        b(1, out->Dims()[Type(a.x) == CUDNN_DATA_FLOAT ? 1 : 3], 1, 1),
+        mixed(Type(a.x) != CUDNN_DATA_FLOAT),
+        rgb(Type(a.x) == CUDNN_DATA_HALF && a.x->Dims()[3] == 3) {
     auto s = a.spec;
     Check(cudnnCreateFilterDescriptor(&w));
-    Check(cudnnSetFilter4dDescriptor(w, CUDNN_DATA_FLOAT, CUDNN_TENSOR_NCHW,
-                                     out->Dims()[1], a.x->Dims()[1] / s.groups,
-                                     s.kernel, s.kernel));
+    Check(cudnnSetFilter4dDescriptor(
+        w, Type(a.x), mixed ? CUDNN_TENSOR_NHWC : CUDNN_TENSOR_NCHW,
+        out->Dims()[mixed ? 3 : 1], a.x->Dims()[mixed ? 3 : 1] / s.groups,
+        s.kernel, s.kernel));
     Check(cudnnCreateConvolutionDescriptor(&conv));
     Check(cudnnSetConvolution2dDescriptor(
         conv, s.padding, s.padding, s.stride, s.stride, 1, 1,
         CUDNN_CROSS_CORRELATION, CUDNN_DATA_FLOAT));
     Check(cudnnSetConvolutionGroupCount(conv, s.groups));
-    Check(cudnnSetConvolutionMathType(conv, CUDNN_FMA_MATH));
+    Check(cudnnSetConvolutionMathType(
+        conv, mixed ? CUDNN_TENSOR_OP_MATH : CUDNN_FMA_MATH));
     int count = 0;
     cudnnConvolutionFwdAlgoPerf_t options[16];
     Check(cudnnGetConvolutionForwardAlgorithm_v7(handle, x, w, conv, y, 16,
                                                  &count, options));
-    fwd = Pick(options, count);
+    fwd = Pick(options, count, mixed);
+    // With FP16 NHWC the v7 heuristic may report a smaller workspace
+    // than the selected execution plan requires. Query its actual size.
+    if (mixed) {
+      Check(cudnnSetConvolutionMathType(conv, fwd.mathType));
+      Check(cudnnGetConvolutionForwardWorkspaceSize(handle, x, w, conv, y,
+                                                    fwd.algo, &fwd.memory));
+    }
   }
   void Backward(cudnnHandle_t handle) {
     if (have_backward) return;
+    if (mixed) Check(cudnnSetConvolutionMathType(conv, CUDNN_TENSOR_OP_MATH));
     int count = 0;
     cudnnConvolutionBwdFilterAlgoPerf_t weights[16];
     Check(cudnnGetConvolutionBackwardFilterAlgorithm_v7(handle, x, y, conv, w,
                                                         16, &count, weights));
     // Large, early feature maps can exceed the normal scratch budget for
     // deterministic FFT weight gradients. Only expand it for reproducible runs.
-    filter =
-        Pick(weights, count, (Deterministic() ? 1024u : 256u) * 1024 * 1024);
+    filter = Pick(weights, count, mixed,
+                  (Deterministic() ? 1024u : 256u) * 1024 * 1024);
+    int weight_count = count;
     cudnnConvolutionBwdDataAlgoPerf_t inputs[16];
     Check(cudnnGetConvolutionBackwardDataAlgorithm_v7(handle, w, y, conv, x, 16,
                                                       &count, inputs));
-    data = Pick(inputs, count);
+    data = Pick(inputs, count, mixed);
+    if (mixed) {
+      // At three input channels the FP16 algorithm 1 launches very few
+      // independent blocks. Prefer a parallel reduction for the RGB stem.
+      if (rgb && !Deterministic()) {
+        for (int i = 0; i < weight_count; ++i) {
+          if (weights[i].status == CUDNN_STATUS_SUCCESS &&
+              weights[i].memory <= 256u * 1024 * 1024 &&
+              weights[i].algo == CUDNN_CONVOLUTION_BWD_FILTER_ALGO_0) {
+            filter = weights[i];
+            break;
+          }
+        }
+      }
+      Check(cudnnSetConvolutionMathType(conv, filter.mathType));
+      Check(cudnnGetConvolutionBackwardFilterWorkspaceSize(
+          handle, x, y, conv, w, filter.algo, &filter.memory));
+      Check(cudnnSetConvolutionMathType(conv, data.mathType));
+      Check(cudnnGetConvolutionBackwardDataWorkspaceSize(
+          handle, w, y, conv, x, data.algo, &data.memory));
+    }
     have_backward = true;
   }
   ~Plan() {
@@ -165,13 +219,15 @@ void Convolution(cudnnHandle_t handle, cudaStream_t stream, Call& a) {
   auto* out = a.dy ? a.dy : a.y;
   const auto& d = a.x->Dims();
   const auto& o = out->Dims();
-  using Key = std::array<int, 10>;
+  const bool mixed = Type(a.x) != CUDNN_DATA_FLOAT;
+  using Key = std::array<int, 11>;
   const Key key = {a.x->GetDevice().index(),
                    int(d[0]),
                    int(d[1]),
                    int(d[2]),
                    int(d[3]),
-                   int(o[1]),
+                   int(o[mixed ? 3 : 1]),
+                   int(Type(a.x)),
                    a.spec.kernel,
                    a.spec.stride,
                    a.spec.padding,
@@ -186,8 +242,8 @@ void Convolution(cudnnHandle_t handle, cudaStream_t stream, Call& a) {
   // gradients are all ones. Keep direct accumulation for these depthwise
   // weight gradients without changing the other convolution algorithms.
   const bool direct_filter =
-      a.dw && a.spec.groups == d[1] && o[1] == d[1] && a.spec.kernel == 3 &&
-      a.spec.padding == 1 &&
+      !mixed && a.dw && a.spec.groups == d[1] && o[1] == d[1] &&
+      a.spec.kernel == 3 && a.spec.padding == 1 &&
       (Deterministic() ||
        p.filter.algo == CUDNN_CONVOLUTION_BWD_FILTER_ALGO_WINOGRAD_NONFUSED);
   size_t bytes = a.dy ? std::max(a.dw && !direct_filter ? p.filter.memory : 0,
@@ -196,9 +252,10 @@ void Convolution(cudnnHandle_t handle, cudaStream_t stream, Call& a) {
   void* space = nullptr;
   if (bytes) CUDA_CHECK(cudaMallocAsync(&space, bytes, stream));
   if (!a.dy) {
-    Check(cudnnConvolutionForward(handle, &kOne, p.x, Ptr(a.x), p.w,
-                                  Ptr(a.weight), p.conv, p.fwd.algo, space,
-                                  bytes, &kZero, p.y, Ptr(out)));
+    if (mixed) Check(cudnnSetConvolutionMathType(p.conv, p.fwd.mathType));
+    Check(cudnnConvolutionForward(handle, &kOne, p.x, a.x->DataPtr(), p.w,
+                                  a.weight->DataPtr(), p.conv, p.fwd.algo,
+                                  space, bytes, &kZero, p.y, out->DataPtr()));
     if (a.bias)
       Check(cudnnAddTensor(handle, &kOne, p.b, Ptr(a.bias), &kOne, p.y,
                            Ptr(out)));
@@ -207,14 +264,18 @@ void Convolution(cudnnHandle_t handle, cudaStream_t stream, Call& a) {
       DepthwiseFilter<<<d[1] * 9, 32 * std::min(8, int(d[0])), 0, stream>>>(
           Ptr(a.x), Ptr(out), Ptr(a.dw), d[0], d[1], d[2], d[3], o[2], o[3],
           a.spec.stride);
-    } else if (a.dw)
+    } else if (a.dw) {
+      if (mixed) Check(cudnnSetConvolutionMathType(p.conv, p.filter.mathType));
       Check(cudnnConvolutionBackwardFilter(
-          handle, &kOne, p.x, Ptr(a.x), p.y, Ptr(out), p.conv, p.filter.algo,
-          space, bytes, &kZero, p.w, Ptr(a.dw)));
-    if (a.dx)
-      Check(cudnnConvolutionBackwardData(handle, &kOne, p.w, Ptr(a.weight), p.y,
-                                         Ptr(out), p.conv, p.data.algo, space,
-                                         bytes, &kZero, p.x, Ptr(a.dx)));
+          handle, &kOne, p.x, a.x->DataPtr(), p.y, out->DataPtr(), p.conv,
+          p.filter.algo, space, bytes, &kZero, p.w, a.dw->DataPtr()));
+    }
+    if (a.dx) {
+      if (mixed) Check(cudnnSetConvolutionMathType(p.conv, p.data.mathType));
+      Check(cudnnConvolutionBackwardData(
+          handle, &kOne, p.w, a.weight->DataPtr(), p.y, out->DataPtr(), p.conv,
+          p.data.algo, space, bytes, &kZero, p.x, a.dx->DataPtr()));
+    }
     if (a.db)
       Check(cudnnConvolutionBackwardBias(handle, &kOne, p.y, Ptr(out), &kZero,
                                          p.b, Ptr(a.db)));

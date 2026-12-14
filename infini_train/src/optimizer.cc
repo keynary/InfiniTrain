@@ -89,6 +89,28 @@ MomentumSGD::MomentumSGD(const NamedParameterList &params, float lr,
     velocities_.push_back(v);
   }
 }
+void MomentumSGD::StepScaled(Tensor *scale, Tensor *tracker,
+                             int growth_interval) {
+  CHECK(scale && tracker && growth_interval > 0 && !params_.empty());
+  auto device = scale->GetDevice();
+  CHECK(device.type() == Device::DeviceType::kCUDA &&
+        tracker->GetDevice() == device &&
+        scale->Dtype() == DataType::kFLOAT32 &&
+        tracker->Dtype() == DataType::kFLOAT32 && scale->Dims().empty() &&
+        tracker->NumElements() == 3 && tracker->IsContiguous());
+  for (const auto &p : params_) {
+    auto g = p->grad();
+    CHECK(p->GetDevice() == device && g && g->GetDevice() == device &&
+          g->Dtype() == p->Dtype() && g->Dims() == p->Dims() &&
+          g->IsContiguous());
+  }
+  core::DeviceGuard guard(device);
+  Dispatcher::Instance().Call<void>(
+      {device.type(), "ScaledMomentum"}, params_.data(), velocities_.data(),
+      params_.size(), scale, tracker, growth_interval, learning_rate_,
+      momentum_, weight_decay_);
+}
+
 void MomentumSGD::Step() {
   for (size_t i = 0; i < params_.size(); ++i) {
     auto &p = params_[i];

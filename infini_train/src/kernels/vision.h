@@ -12,7 +12,8 @@ enum class Op : uint8_t {
   kRelu,
   kRelu6
 };
-// All dense tensors are FP32 NCHW. Filters are OIHW per group.
+// FP32 activations are NCHW and CUDA reduced precision uses NHWC.
+// Master filters are OIHW in both cases.
 // The autograd boundary owns all storage, including saved batch statistics.
 struct Spec {
   Op op;
@@ -20,6 +21,7 @@ struct Spec {
   bool training = true;
   double eps = 1e-5;
   float momentum = 0.1f;
+  float activation_limit = 0.f;
 };
 struct Call {
   Spec spec;
@@ -28,5 +30,6 @@ struct Call {
   Tensor *running_mean = nullptr, *running_var = nullptr;
   Tensor *mean = nullptr, *inv_std = nullptr;
   Tensor *dy = nullptr, *dx = nullptr, *dw = nullptr, *db = nullptr;
+  Tensor *packed = nullptr;
 };
 }  // namespace infini_train::vision
