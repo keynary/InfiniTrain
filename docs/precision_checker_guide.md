@@ -134,28 +134,32 @@ log_precision_check/
 
 ### precision_compare.py
 
-用于对比两次运行的 NPY 文件：
+将待测张量放在 `--dir1`，参考张量放在 `--dir2`。工具按相对路径匹配 NPY 文件，
+例如 `rank_0/Linear_backward.npy`。加上 `--csv` 可将每个张量的结果导出到表格。
 
 ```bash
 python scripts/precision_check/precision_compare.py \
     --dir1 ./precision_check/20260122_143052 \
     --dir2 ./precision_check/20260122_143105 \
     --atol 1e-5 \
-    --rtol 1e-3
+    --rtol 1e-3 \
+    --csv errors.csv
 ```
 
-输出示例：
-```
-Comparing Block_0_forward.npy:
-  Shape: (2, 1024, 768) vs (2, 1024, 768) ✓
-  Dtype: float32 vs float32 ✓
-  Max abs diff: 1.23e-06 ✓
-  Max rel diff: 2.34e-07 ✓
+例如，待测值为 `[3, 6]`、参考值为 `[3, 4]` 时，绝对误差为 `[0, 2]`。
+表格中的 `max_abs_diff` 为 2，`mean_abs_diff` 为 1，`p99_abs_diff` 为 1.98
+（线性插值）。`relative_l2` 为差值的 L2 范数除以参考值的 L2 范数，即 `2 / 5 = 0.4`。
+当参考张量全为零时，待测值也全为零则记 0，否则记 `inf`。
 
-Summary: 433/433 files passed
-```
+`match` 仍按 `numpy.allclose` 的逐元素容差判定。空张量、非有限值、形状或类型
+不匹配时，`error` 列说明原因，误差列留空。没有任何配对、任一配对出错或超出
+容差时，命令返回非零退出码。只缺部分文件时，工具仍按已有配对判断退出码。
+检查覆盖率时请同时查看 `Missing` 汇总和表格中 `match` 留空的行。
 
 ## 测试验证
+
+只测试离线对比工具时，安装 NumPy 后在仓库根目录运行
+`python -m unittest discover -s scripts/precision_check -v`。
 
 使用 `test_precision_check` 二进制进行功能验证：
 
