@@ -93,6 +93,38 @@ __global__ void MeanLoss(const T *losses, int n, T *result) {
     result[0] = common::cuda::Cast<T>(static_cast<float>(total / n));
 }
 
+// Small classifiers need only a subwarp per row. Reduction stays in registers
+// and multiple samples share a block. The log-softmax is also used for dX.
+template <bool Backward, typename Target, typename T>
+__global__ void SmallCrossEntropy(const T *x, const Target *labels,
+                                  const T *upstream, T *out, int rows,
+                                  int cols) {
+  int row = (blockIdx.x * blockDim.x + threadIdx.x) / 16;
+  int c = threadIdx.x % 16;
+  int i = row * cols + c;
+  bool valid = row < rows && c < cols;
+  float value = valid ? common::cuda::Cast<float>(x[i]) : kNegativeInfinity;
+  float maximum = value;
+  for (int d = 8; d; d >>= 1) {
+    maximum = fmaxf(maximum, __shfl_xor_sync(0xffffffff, maximum, d, 16));
+  }
+  float shifted = value - maximum;
+  float sum = valid ? expf(shifted) : 0.f;
+  for (int d = 8; d; d >>= 1) {
+    sum += __shfl_xor_sync(0xffffffff, sum, d, 16);
+  }
+  if (!valid) return;
+  int label = static_cast<int>(labels[row]);
+  float log_probability = shifted - logf(sum);
+  if constexpr (Backward) {
+    float scale = common::cuda::Cast<float>(upstream[0]) / rows;
+    out[i] = common::cuda::Cast<T>((c == label ? -scale : 0.f) +
+                                   expf(log_probability) * scale);
+  } else if (c == label) {
+    out[row] = common::cuda::Cast<T>(-log_probability);
+  }
+}
+
 std::shared_ptr<Tensor> CrossEntropyForward(
     const std::shared_ptr<Tensor> &input,
     const std::shared_ptr<Tensor> &target) {
@@ -125,9 +157,15 @@ std::shared_ptr<Tensor> CrossEntropyForward(
         const Tinput *input_ptr = static_cast<const Tinput *>(input->DataPtr());
         Tinput *batched_loss_ptr =
             static_cast<Tinput *>(batched_output->DataPtr());
-        CrossEntropyForwardKernel<threads_per_block, Ttarget, Tinput>
-            <<<num_blocks, threads_per_block, 0, cuda_stream>>>(
-                input_ptr, target_ptr, batched_loss_ptr, bs, num_classes);
+        if (num_classes <= 16 && bs > 0) {
+          SmallCrossEntropy<false, Ttarget, Tinput>
+              <<<(bs + 15) / 16, 256, 0, cuda_stream>>>(
+                  input_ptr, target_ptr, nullptr, batched_loss_ptr, bs,
+                  num_classes);
+        } else
+          CrossEntropyForwardKernel<threads_per_block, Ttarget, Tinput>
+              <<<num_blocks, threads_per_block, 0, cuda_stream>>>(
+                  input_ptr, target_ptr, batched_loss_ptr, bs, num_classes);
 
         auto loss = std::make_shared<Tensor>(std::vector<int64_t>{},
                                              input->Dtype(), device);
@@ -248,10 +286,16 @@ std::shared_ptr<Tensor> CrossEntropyBackward(
             static_cast<const Tinput *>(input_casted->DataPtr());
         Tinput *input_grad_ptr = static_cast<Tinput *>(grad_input->DataPtr());
 
-        CrossEntropyBackwardKernel<threads_per_block, Ttarget, Tinput>
-            <<<num_blocks, threads_per_block, 0, cuda_stream>>>(
-                input_ptr, input_grad_ptr, target_ptr, output_grad_ptr, bs,
-                num_classes);
+        if (num_classes <= 16 && bs > 0) {
+          SmallCrossEntropy<true, Ttarget, Tinput>
+              <<<(bs + 15) / 16, 256, 0, cuda_stream>>>(
+                  input_ptr, target_ptr, output_grad_ptr, input_grad_ptr, bs,
+                  num_classes);
+        } else
+          CrossEntropyBackwardKernel<threads_per_block, Ttarget, Tinput>
+              <<<num_blocks, threads_per_block, 0, cuda_stream>>>(
+                  input_ptr, input_grad_ptr, target_ptr, output_grad_ptr, bs,
+                  num_classes);
       },
       "CUDA CrossEntropyBackward");
 

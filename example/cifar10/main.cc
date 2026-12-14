@@ -9,11 +9,9 @@
 #include <memory>
 #include <numbers>
 #include <numeric>
-#include <ostream>
-#include <random>
+#include <optional>
 #include <sstream>
 #include <string>
-#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -44,6 +42,10 @@
 #include "example/cifar10/state.h"
 
 DEFINE_string(model, "resnet18", "resnet18 or mobilenetv2");
+DEFINE_bool(trace_layers, false,
+            "Save the first training step's layer outputs under --dump");
+DEFINE_string(benchmark, "",
+              "Replay one resident batch and export its PyTorch inputs here");
 DEFINE_string(device, "cpu", "cpu or cuda");
 DEFINE_string(data, "cifar-10-batches-bin", "CIFAR-10 binary batch directory");
 DEFINE_int32(batch_size, 128, "Global batch size");
@@ -130,6 +132,12 @@ void Run() {
         FLAGS_eval_batches >= -1 && FLAGS_log_interval >= 0);
   CHECK(FLAGS_stop_after_epoch >= 0 && FLAGS_stop_after_epoch <= FLAGS_epochs);
   CHECK(!FLAGS_eval_only || (!FLAGS_resume.empty() && FLAGS_eval_batches >= 0));
+  const bool bench = !FLAGS_benchmark.empty();
+  if (bench) {
+    CHECK(FLAGS_epochs == 1 && FLAGS_steps > 0 && FLAGS_save.empty() &&
+          FLAGS_resume.empty() && FLAGS_dump.empty() && FLAGS_indices.empty() &&
+          FLAGS_eval_batches == -1);
+  }
   CHECK(world == 1 || FLAGS_device == "cuda");
   Device device = FLAGS_device == "cpu" ? Device()
                                         : Device(Device::DeviceType::kCUDA,
@@ -160,8 +168,20 @@ void Run() {
     progress = Restore(fs::path(FLAGS_resume) / (suffix + ".bin"), state,
                        settings.str());
   fs::path dump;
-  if (!FLAGS_dump.empty()) {
-    dump = fs::path(FLAGS_dump) / suffix;
+  State activations;
+  bool trace = FLAGS_trace_layers;
+  CHECK(!trace || !FLAGS_dump.empty());
+  if (trace) {
+    for (auto& [key, layer] : model->NamedModules()) {
+      if (key.empty()) continue;
+      layer->RegisterForwardPostHook(
+          [&, name = key](nn::Module*, const auto&, const auto& outputs) {
+            if (trace) activations.emplace(name, outputs.at(0));
+          });
+    }
+  }
+  if (!FLAGS_dump.empty() || bench) {
+    dump = fs::path(bench ? FLAGS_benchmark : FLAGS_dump) / suffix;
     fs::create_directories(dump);
     std::ofstream topology(dump / "graph.txt");
     model->Export(topology);
@@ -203,7 +223,8 @@ void Run() {
       FLAGS_stop_after_epoch ? FLAGS_stop_after_epoch : FLAGS_epochs;
   const int available = data.Size() / FLAGS_batch_size;
   int steps = FLAGS_steps ? FLAGS_steps : available;
-  CHECK(steps > FLAGS_warmup && (FLAGS_synthetic || steps <= available));
+  CHECK(steps > FLAGS_warmup &&
+        (bench || FLAGS_synthetic || steps <= available));
   CHECK(progress.epoch < end && progress.step == progress.epoch * steps);
   for (int epoch = progress.epoch; epoch < end; ++epoch) {
     model->Train();
@@ -224,18 +245,37 @@ void Run() {
         index << shard[i % shard.size()] << "\n";
       CHECK(index);
     }
+    std::pair<T, T> fixed;
+    if (bench) {
+      fixed = data.Batch(shard.data(), batch, device,
+                         FLAGS_augment ? &progress.augment : nullptr);
+      Save(dump / "batch.bin", {{"x", fixed.first}, {"y", fixed.second}});
+      dump.clear();
+      std::cout << "benchmark=resident_batch" << std::endl;
+    }
     Clock::time_point begin;
-    double total = 0;
+    auto total = std::make_shared<Tensor>(std::vector<int64_t>{},
+                                          DataType::kFLOAT32, device);
+    total->Fill(0.f);
+    const auto accumulate =
+        Dispatcher::Instance().GetKernel({device.type(), "AccumulateGrad"});
     for (int s = 0; s < steps; ++s) {
       if (s == FLAGS_warmup) {
         Sync(device);
         impl->ResetMemPoolHighWatermarks(device);
         begin = Clock::now();
       }
-      auto [x, y] = data.Batch(&shard[(s % available) * batch], batch, device,
-                               FLAGS_augment ? &progress.augment : nullptr);
+      auto [x, y] =
+          bench ? fixed
+                : data.Batch(&shard[(s % available) * batch], batch, device,
+                             FLAGS_augment ? &progress.augment : nullptr);
       opt.ZeroGrad();
       auto logits = (*train)({x})[0];
+      if (trace) {
+        Save(dump / "layers.bin", activations);
+        activations.clear();
+        trace = false;
+      }
       auto loss = criterion.Forward({logits, y})[0];
       loss->Backward();
       if (ddp) ddp->FinishGradSync();
@@ -255,25 +295,35 @@ void Run() {
       }
       opt.Step();
       if (!dump.empty()) Save(dump / (stem + "-after.bin"), state);
-      if (group)
-        parallel::comm::AllReduce(loss, parallel::comm::ReduceOpType::kAvg,
-                                  group);
-      float value = ScalarValue(loss);
-      CHECK(std::isfinite(value)) << "Nonfinite loss at step " << progress.step;
-      total += value;
-      if (id == 0 && FLAGS_log_interval > 0 &&
-          ((s + 1) % FLAGS_log_interval == 0 || s == 0))
-        std::cout << "step=" << progress.step << " epoch=" << epoch + 1
-                  << " lr=" << lr << " loss=" << value << std::endl;
+      // Keep the running sum on device. Only reporting boundaries need
+      // a host synchronization or a separate scalar collective.
+      accumulate.Call<void, const T&, float, const T&>(loss, 1.f, total);
+      if (FLAGS_log_interval > 0 &&
+          ((s + 1) % FLAGS_log_interval == 0 || s == 0)) {
+        if (group)
+          parallel::comm::AllReduce(loss, parallel::comm::ReduceOpType::kAvg,
+                                    group);
+        float value = ScalarValue(loss);
+        CHECK(std::isfinite(value))
+            << "Nonfinite loss at step " << progress.step;
+        if (id == 0)
+          std::cout << "step=" << progress.step << " epoch=" << epoch + 1
+                    << " lr=" << lr << " loss=" << value << std::endl;
+      }
     }
     Sync(device);
     double seconds =
         std::chrono::duration<double>(Clock::now() - begin).count();
     auto [used, reserved] = impl->GetMemPoolPeakMB(device);
+    if (group)
+      parallel::comm::AllReduce(total, parallel::comm::ReduceOpType::kAvg,
+                                group);
+    float average = ScalarValue(total) / steps;
+    CHECK(std::isfinite(average));
     progress.epoch = epoch + 1;
     if (!id)
       std::cout << "train epoch=" << progress.epoch << " step=" << progress.step
-                << " lr=" << lr << " loss=" << total / steps
+                << " lr=" << lr << " loss=" << average
                 << " measured_steps=" << steps - FLAGS_warmup
                 << " seconds=" << seconds << " images_per_second="
                 << (steps - FLAGS_warmup) * FLAGS_batch_size / seconds

@@ -1,5 +1,7 @@
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
+#include <initializer_list>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -10,7 +12,6 @@
 #include "infini_train/include/core/runtime/device_guard.h"
 #include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
-#include "infini_train/include/nn/modules/module.h"
 #include "infini_train/include/nn/modules/vision.h"
 #include "infini_train/include/optimizer.h"
 #include "infini_train/include/tensor.h"
@@ -36,7 +37,67 @@ void Expect(const T& t, const std::vector<float>& expected, float tol = 1e-5) {
   for (size_t i = 0; i < expected.size(); ++i)
     EXPECT_NEAR(v[i], expected[i], tol) << i;
 }
-class VisionTest : public test::InfiniTrainTest {};
+class VisionTest : public test::InfiniTrainTest {
+ protected:
+  void SetUp() override {
+#ifndef INFINITRAIN_CUDNN
+    if (GetDevice().IsCUDA()) GTEST_SKIP() << "CUDA vision tests need cuDNN";
+#endif
+  }
+};
+
+TEST_P(VisionTest, DepthwiseShapes) {
+  for (int batch : {1, 8, 128}) {
+    for (int size : {32, 64}) {
+      for (int stride : {1, 2}) {
+        const int width = size / stride;
+        auto layer = std::make_shared<nn::Conv2d>(2, 2, 3, stride, 1, 2, true);
+        layer->To(GetDevice());
+        layer->parameter("weight")->Fill(1.f);
+        layer->parameter("bias")->Fill(0.5f);
+        auto x = Input(GetDevice(), {batch, 2, size, size},
+                       std::vector<float>(batch * 2 * size * size, 1.f));
+        auto y = layer->Forward({x})[0];
+        ASSERT_EQ(y->Dims(), (std::vector<int64_t>{batch, 2, width, width}));
+        const int positions = batch * width * width;
+        auto host = y->To(Device());
+        core::GetDeviceGuardImpl(GetDevice().type())
+            ->SynchronizeDevice(GetDevice());
+        auto* p = static_cast<const float*>(host.DataPtr());
+        EXPECT_FLOAT_EQ(p[0], 4.5f);
+        EXPECT_FLOAT_EQ(p[width + 1], 9.5f);
+        EXPECT_FLOAT_EQ(p[2 * positions - 1], stride == 1 ? 4.5f : 9.5f);
+        y->Backward(Input(GetDevice(), y->Dims(),
+                          std::vector<float>(2 * positions, 1.f)));
+        const float count = positions;
+        Expect(layer->parameter("bias")->grad(), {count, count});
+        std::vector<float> expected;
+        for (int i = 0; i < 18; ++i) {
+          const int u = i % 9 / 3, v = i % 3;
+          int rows = width - (u == 0 || (u == 2 && stride == 1));
+          int cols = width - (v == 0 || (v == 2 && stride == 1));
+          expected.push_back(batch * rows * cols);
+        }
+        Expect(layer->parameter("weight")->grad(), expected);
+      }
+    }
+  }
+}
+TEST_P(VisionTest, MomentumAndWeightDecay) {
+  auto p = Input(GetDevice(), {1}, {2.f});
+  optimizers::MomentumSGD step({{"p", p}}, 0.1f, 0.5f, 0.25f);
+  p->set_grad(Input(GetDevice(), {1}, {1.f}));
+  step.Step();
+  Expect(p, {1.85f});
+  auto state = step.StateDict();
+  Expect(state.at("velocity.p"), {1.5f});
+  optimizers::MomentumSGD resumed({{"p", p}}, 0.1f, 0.5f, 0.25f);
+  resumed.LoadStateDict(state);
+  p->set_grad(Input(GetDevice(), {1}, {-1.f}));
+  resumed.Step();
+  Expect(p, {1.82875f});
+  Expect(resumed.StateDict().at("velocity.p"), {0.2125f});
+}
 TEST_P(VisionTest, DepthwiseAndUpdate) {
   auto layer = std::make_shared<nn::Conv2d>(2, 2, 2, 1, 0, 2, true);
   layer->To(GetDevice());

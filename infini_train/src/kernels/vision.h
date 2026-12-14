@@ -18,7 +18,8 @@ struct Spec {
   Op op;
   int kernel = 1, stride = 1, padding = 0, groups = 1;
   bool training = true;
-  float eps = 1e-5f, momentum = 0.1f;
+  double eps = 1e-5;
+  float momentum = 0.1f;
 };
 struct Call {
   Spec spec;

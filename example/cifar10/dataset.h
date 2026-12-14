@@ -6,10 +6,10 @@
 #include <utility>
 #include <vector>
 
-#include "infini_train/include/device.h"
 namespace infini_train {
+class Device;
 class Tensor;
-}
+}  // namespace infini_train
 namespace infini_train::cifar10 {
 class Dataset {
  public:

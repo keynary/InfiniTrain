@@ -2,6 +2,7 @@
 
 #include <cmath>
 #include <cstdint>
+#include <initializer_list>
 #include <memory>
 #include <ostream>
 #include <string>
@@ -140,7 +141,7 @@ List Conv2d::Forward(const List& xs) {
                   padding_, groups_},
                  in);
 }
-BatchNorm2d::BatchNorm2d(int channels, float eps, float momentum)
+BatchNorm2d::BatchNorm2d(int channels, double eps, float momentum)
     : CloneableModule("BatchNorm2d"), eps_(eps), momentum_(momentum) {
   CHECK(channels > 0 && eps >= 1e-5f && momentum >= 0 && momentum <= 1);
   parameters_["weight"] = init::Ones(Empty({channels}))->RequiresGrad();

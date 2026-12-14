@@ -19,12 +19,13 @@ class Conv2d : public CloneableModule<Conv2d> {
 };
 class BatchNorm2d : public CloneableModule<BatchNorm2d> {
  public:
-  explicit BatchNorm2d(int channels, float eps = 1e-5f, float momentum = 0.1f);
+  explicit BatchNorm2d(int channels, double eps = 1e-5, float momentum = 0.1f);
   std::vector<std::shared_ptr<Tensor>> Forward(
       const std::vector<std::shared_ptr<Tensor>>& inputs) override;
 
  private:
-  float eps_, momentum_;
+  double eps_;
+  float momentum_;
 };
 class MaxPool2d : public CloneableModule<MaxPool2d> {
  public:

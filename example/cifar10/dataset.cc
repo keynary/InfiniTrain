@@ -1,10 +1,10 @@
 #include "example/cifar10/dataset.h"
 
+#include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
 #include <memory>
-#include <ostream>
 #include <random>
 #include <string>
 #include <utility>
