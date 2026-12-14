@@ -1,0 +1,62 @@
+#pragma once
+#include <memory>
+#include <vector>
+
+#include "infini_train/include/nn/modules/module.h"
+namespace infini_train {
+class Tensor;
+}
+namespace infini_train::nn {
+class Conv2d : public CloneableModule<Conv2d> {
+ public:
+  Conv2d(int in_channels, int out_channels, int kernel_size, int stride = 1,
+         int padding = 0, int groups = 1, bool bias = true);
+  std::vector<std::shared_ptr<Tensor>> Forward(
+      const std::vector<std::shared_ptr<Tensor>>& inputs) override;
+
+ private:
+  int stride_, padding_, groups_;
+};
+class BatchNorm2d : public CloneableModule<BatchNorm2d> {
+ public:
+  explicit BatchNorm2d(int channels, float eps = 1e-5f, float momentum = 0.1f);
+  std::vector<std::shared_ptr<Tensor>> Forward(
+      const std::vector<std::shared_ptr<Tensor>>& inputs) override;
+
+ private:
+  float eps_, momentum_;
+};
+class MaxPool2d : public CloneableModule<MaxPool2d> {
+ public:
+  explicit MaxPool2d(int kernel_size, int stride = 0, int padding = 0);
+  std::vector<std::shared_ptr<Tensor>> Forward(
+      const std::vector<std::shared_ptr<Tensor>>& inputs) override;
+
+ private:
+  int kernel_, stride_, padding_;
+};
+class AdaptiveAvgPool2d : public CloneableModule<AdaptiveAvgPool2d> {
+ public:
+  explicit AdaptiveAvgPool2d(int output_size = 1);
+  std::vector<std::shared_ptr<Tensor>> Forward(
+      const std::vector<std::shared_ptr<Tensor>>& inputs) override;
+};
+class ReLU : public CloneableModule<ReLU> {
+ public:
+  ReLU();
+  std::vector<std::shared_ptr<Tensor>> Forward(
+      const std::vector<std::shared_ptr<Tensor>>& inputs) override;
+};
+class ReLU6 : public CloneableModule<ReLU6> {
+ public:
+  ReLU6();
+  std::vector<std::shared_ptr<Tensor>> Forward(
+      const std::vector<std::shared_ptr<Tensor>>& inputs) override;
+};
+class Flatten : public CloneableModule<Flatten> {
+ public:
+  Flatten();
+  std::vector<std::shared_ptr<Tensor>> Forward(
+      const std::vector<std::shared_ptr<Tensor>>& inputs) override;
+};
+}  // namespace infini_train::nn

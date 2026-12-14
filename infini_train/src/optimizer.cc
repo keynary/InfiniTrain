@@ -78,6 +78,45 @@ void Optimizer::set_initial_learning_rate(float lr) {
 
 namespace optimizers {
 
+MomentumSGD::MomentumSGD(const NamedParameterList &params, float lr,
+                         float momentum, float decay)
+    : Optimizer(params, lr), momentum_(momentum), weight_decay_(decay) {
+  CHECK(momentum >= 0 && momentum < 1 && decay >= 0 && lr >= 0);
+  for (const auto &p : params_) {
+    CHECK(p->Dtype() == DataType::kFLOAT32 && p->IsContiguous());
+    auto v = std::make_shared<Tensor>(p->Dims(), p->Dtype(), p->GetDevice());
+    v->Fill(0.f);
+    velocities_.push_back(v);
+  }
+}
+void MomentumSGD::Step() {
+  for (size_t i = 0; i < params_.size(); ++i) {
+    auto &p = params_[i];
+    auto g = p->grad();
+    if (!g) continue;
+    CHECK(g->Dtype() == p->Dtype() && g->Dims() == p->Dims() &&
+          g->GetDevice() == p->GetDevice());
+    if (!g->IsContiguous()) g = g->Contiguous();
+    core::DeviceGuard guard(p->GetDevice());
+    Dispatcher::Instance().Call<void>({p->GetDevice().type(), "MomentumUpdate"},
+                                      p.get(), g.get(), velocities_[i].get(),
+                                      learning_rate_, momentum_, weight_decay_);
+  }
+}
+std::unordered_map<std::string, std::shared_ptr<Tensor>>
+MomentumSGD::StateDict() const {
+  std::unordered_map<std::string, std::shared_ptr<Tensor>> state;
+  for (size_t i = 0; i < params_.size(); ++i)
+    CHECK(state.emplace("velocity." + parameter_names_[i], velocities_[i])
+              .second);
+  return state;
+}
+void MomentumSGD::LoadStateDict(
+    const std::unordered_map<std::string, std::shared_ptr<Tensor>> &state) {
+  CHECK_EQ(state.size(), velocities_.size());
+  for (const auto &[name, t] : StateDict()) t->CopyFrom(state.at(name));
+}
+
 SGD::SGD(const std::vector<std::shared_ptr<Tensor>> &params,
          float learning_rate)
     : Optimizer(params, learning_rate) {}

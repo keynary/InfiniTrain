@@ -46,27 +46,19 @@ std::shared_ptr<Tensor> CrossEntropyForward(
           static_cast<const float *>(input->DataPtr())[i * num_classes + j] -
           max_logit);
     }
-    // TODO(dcj): support multi datatypes later
-    if (target->Dtype() == DataType::kUINT8) {
-      static_cast<float *>(output->DataPtr())[0] -=
-          log(exp(static_cast<const float *>(
-                      input->DataPtr())[i * num_classes +
-                                        static_cast<const uint8_t *>(
-                                            target->DataPtr())[i]] -
-                  max_logit) /
-              sum_exp);
-    } else if (target->Dtype() == DataType::kINT64) {
-      static_cast<float *>(output->DataPtr())[0] -=
-          log(exp(static_cast<const float *>(
-                      input->DataPtr())[i * num_classes +
-                                        static_cast<const int64_t *>(
-                                            target->DataPtr())[i]] -
-                  max_logit) /
-              sum_exp);
-    } else {
-      LOG(FATAL) << "Unsupported target data type: "
-                 << static_cast<int>(target->Dtype());
-    }
+    CHECK(target->Dtype() == DataType::kINT64 ||
+          target->Dtype() == DataType::kUINT8);
+    const int64_t label =
+        target->Dtype() == DataType::kINT64
+            ? static_cast<const int64_t *>(target->DataPtr())[i]
+            : static_cast<const uint8_t *>(target->DataPtr())[i];
+    CHECK(label >= 0 && label < num_classes);
+    const float value =
+        static_cast<const float *>(input->DataPtr())[i * num_classes + label];
+    // Avoid underflow from log(exp(value - max_logit)) for very unlikely
+    // labels.
+    static_cast<float *>(output->DataPtr())[0] +=
+        std::log(sum_exp) - (value - max_logit);
   }
   static_cast<float *>(output->DataPtr())[0] /= bs;
   return {output};

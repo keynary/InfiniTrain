@@ -1,0 +1,304 @@
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <filesystem>
+#include <fstream>
+#include <iomanip>
+#include <iostream>
+#include <memory>
+#include <numbers>
+#include <numeric>
+#include <ostream>
+#include <random>
+#include <sstream>
+#include <string>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
+#include "gflags/gflags.h"
+#include "glog/logging.h"
+
+#include "infini_train/include/autograd/grad_mode.h"
+#include "infini_train/include/core/runtime/device_guard.h"
+#include "infini_train/include/datatype.h"
+#include "infini_train/include/device.h"
+#include "infini_train/include/dispatcher.h"
+#include "infini_train/include/nn/modules/loss.h"
+#include "infini_train/include/nn/modules/module.h"
+#include "infini_train/include/nn/parallel/comm.h"
+#include "infini_train/include/nn/parallel/ddp/distributed_data_parallel.h"
+#include "infini_train/include/nn/parallel/ddp/distributed_data_parallel_config.h"
+#include "infini_train/include/nn/parallel/global.h"
+#include "infini_train/include/nn/parallel/model_parallel_config.h"
+#include "infini_train/include/nn/parallel/process_group.h"
+#include "infini_train/include/nn/parallel/rank.h"
+#include "infini_train/include/nn/parallel/reduce_op_type.h"
+#include "infini_train/include/nn/parallel/utils.h"
+#include "infini_train/include/optimizer.h"
+#include "infini_train/include/tensor.h"
+
+#include "example/cifar10/dataset.h"
+#include "example/cifar10/net.h"
+#include "example/cifar10/state.h"
+
+DEFINE_string(model, "resnet18", "resnet18 or mobilenetv2");
+DEFINE_string(device, "cpu", "cpu or cuda");
+DEFINE_string(data, "cifar-10-batches-bin", "CIFAR-10 binary batch directory");
+DEFINE_int32(batch_size, 128, "Global batch size");
+DEFINE_int32(epochs, 20, "Cosine schedule horizon");
+DEFINE_int32(steps, 0, "Limit steps per epoch (0 runs the whole split)");
+DEFINE_int32(stop_after_epoch, 0,
+             "Stop at this completed epoch without changing the schedule");
+DEFINE_int32(warmup, 0, "Steps excluded from throughput");
+DEFINE_int32(eval_batches, 0, "Limit evaluation batches (0 all, -1 skip)");
+DEFINE_int32(seed, 42, "Seed for weights, sampler and augmentation");
+DEFINE_double(lr, 0.1, "Starting learning rate");
+DEFINE_double(momentum, 0.9, "SGD momentum");
+DEFINE_double(weight_decay, 0.0005, "Coupled L2 regularization");
+DEFINE_bool(augment, true, "Zero-pad by four, random crop and horizontal flip");
+DEFINE_bool(synthetic, false,
+            "Use deterministic random samples for smoke tests only");
+DEFINE_string(save, "", "Checkpoint directory updated after each epoch");
+DEFINE_string(resume, "", "Checkpoint directory to restore");
+DEFINE_bool(eval_only, false, "Evaluate restored weights");
+DEFINE_string(
+    dump, "",
+    "Export topology, inputs, gradients and states for reference comparison");
+DEFINE_string(indices, "", "Write this rank's sample indices per epoch");
+DEFINE_int32(log_interval, 50,
+             "Print train metrics every N steps (0 disables)");
+namespace infini_train::cifar10 {
+namespace {
+namespace fs = std::filesystem;
+namespace parallel = nn::parallel;
+namespace global = parallel::global;
+using T = std::shared_ptr<Tensor>;
+using Clock = std::chrono::steady_clock;
+void Sync(Device device) {
+  core::GetDeviceGuardImpl(device.type())->SynchronizeDevice(device);
+}
+float ScalarValue(const T& t) {
+  auto host = t->To(Device());
+  Sync(t->GetDevice());
+  return *static_cast<const float*>(host.DataPtr());
+}
+void Evaluate(Network& model, const Dataset& test, Device device, int batch,
+              int epoch, const fs::path& dump) {
+  autograd::NoGradGuard guard;
+  model.Eval();
+  int count = 0, correct = 0;
+  double loss = 0;
+  std::vector<int> ids(test.Size());
+  std::iota(ids.begin(), ids.end(), 0);
+  nn::CrossEntropyLoss criterion;
+  while (count < test.Size() &&
+         (FLAGS_eval_batches == 0 || count / batch < FLAGS_eval_batches)) {
+    int n = std::min(batch, test.Size() - count);
+    auto [x, y] = test.Batch(ids.data() + count, n, device);
+    auto logits = model({x})[0];
+    auto l = criterion.Forward({logits, y})[0];
+    auto scores = logits->To(Device()), labels = y->To(Device());
+    loss += n * ScalarValue(l);
+    const auto* p = static_cast<const float*>(scores.DataPtr());
+    const auto* target = static_cast<const int64_t*>(labels.DataPtr());
+    for (int i = 0; i < n; ++i, p += 10)
+      correct += std::max_element(p, p + 10) - p == target[i];
+    if (count == 0 && !dump.empty())
+      Save(dump / ("eval-" + std::to_string(epoch) + ".bin"),
+           {{"x", x}, {"y", y}, {"logits", logits}, {"loss", l}});
+    count += n;
+  }
+  CHECK(count > 0 && std::isfinite(loss));
+  std::cout << "eval epoch=" << epoch << " samples=" << count
+            << " test_loss=" << loss / count
+            << " top1=" << 100.0 * correct / count << std::endl;
+}
+void Run() {
+  parallel::ModelParallelConfig config;
+  config.expert_tensor_parallel_size = 1;
+  global::InitAllEnv(1, config);
+  parallel::Rank rank(global::GetGlobalProcRank(), 0, global::GetNprocPerNode(),
+                      1);
+  int id = rank.GlobalRank(), world = global::GetDataParallelSize();
+  global::thread_global_rank = id;
+  CHECK(FLAGS_device == "cpu" || FLAGS_device == "cuda");
+  CHECK(FLAGS_batch_size > 0 && FLAGS_batch_size <= 50000 &&
+        FLAGS_batch_size % world == 0);
+  CHECK(FLAGS_epochs > 0 && FLAGS_steps >= 0 && FLAGS_warmup >= 0 &&
+        FLAGS_eval_batches >= -1 && FLAGS_log_interval >= 0);
+  CHECK(FLAGS_stop_after_epoch >= 0 && FLAGS_stop_after_epoch <= FLAGS_epochs);
+  CHECK(!FLAGS_eval_only || (!FLAGS_resume.empty() && FLAGS_eval_batches >= 0));
+  CHECK(world == 1 || FLAGS_device == "cuda");
+  Device device = FLAGS_device == "cpu" ? Device()
+                                        : Device(Device::DeviceType::kCUDA,
+                                                 global::GetDeviceIndex(0));
+  CHECK(Dispatcher::Instance().HasKernel({device.type(), "VisionForward"}))
+      << "Build with cuDNN for CUDA";
+  core::DeviceGuard guard(device);
+  auto* impl = core::GetDeviceGuardImpl(device.type());
+  const int batch = FLAGS_batch_size / world;
+  const std::string suffix = "rank" + std::to_string(id);
+  auto model = std::make_shared<Network>(FLAGS_model, FLAGS_seed);
+  model->To(device);
+  auto params = model->NamedParameters();
+  optimizers::MomentumSGD opt(params, FLAGS_lr, FLAGS_momentum,
+                              FLAGS_weight_decay);
+  State state = model->StateDict();
+  state.merge(opt.StateDict());
+  std::ostringstream settings;
+  settings << std::setprecision(17) << FLAGS_model << " " << FLAGS_epochs << " "
+           << FLAGS_batch_size << " " << FLAGS_steps << " " << FLAGS_seed << " "
+           << FLAGS_augment << " " << FLAGS_synthetic << " " << FLAGS_lr << " "
+           << FLAGS_momentum << " " << FLAGS_weight_decay << " " << world << " "
+           << id;
+  Progress progress;
+  progress.shuffle.seed(FLAGS_seed);
+  progress.augment.seed(static_cast<unsigned>(FLAGS_seed) + 1 + id);
+  if (!FLAGS_resume.empty())
+    progress = Restore(fs::path(FLAGS_resume) / (suffix + ".bin"), state,
+                       settings.str());
+  fs::path dump;
+  if (!FLAGS_dump.empty()) {
+    dump = fs::path(FLAGS_dump) / suffix;
+    fs::create_directories(dump);
+    std::ofstream topology(dump / "graph.txt");
+    model->Export(topology);
+    std::ofstream meta(dump / "config.txt");
+    meta << std::setprecision(17) << FLAGS_momentum << " " << FLAGS_weight_decay
+         << " " << progress.step << " " << world << "\n";
+    Save(dump / "initial.bin", state);
+  }
+  std::cout << std::setprecision(9) << "model=" << FLAGS_model << " rank=" << id
+            << " world=" << world << " device=" << device << " batch=" << batch
+            << " synthetic=" << FLAGS_synthetic << " augment=" << FLAGS_augment
+            << " resume_step=" << progress.step << std::endl;
+  std::unique_ptr<Dataset> test;
+  if (id == 0 && FLAGS_eval_batches >= 0)
+    test = std::make_unique<Dataset>(FLAGS_data, false,
+                                     FLAGS_synthetic ? batch : 0);
+  if (FLAGS_eval_only) {
+    if (test) Evaluate(*model, *test, device, batch, progress.epoch, dump);
+    return;
+  }
+  std::shared_ptr<parallel::DistributedDataParallel> ddp;
+  const parallel::ProcessGroup* group = nullptr;
+  std::shared_ptr<nn::Module> train = model;
+  if (world > 1) {
+    auto* factory = parallel::ProcessGroupFactory::Instance(device.type());
+    group = factory->GetOrCreate(
+        parallel::GetDataParallelWithContextProcessGroupName(id),
+        parallel::GetDataParallelWithContextGroupRanks(id));
+    ddp = std::make_shared<parallel::DistributedDataParallel>(
+        model, rank, parallel::DistributedDataParallelConfig{});
+    train = ddp;
+  }
+  Dataset data(FLAGS_data, true,
+               FLAGS_synthetic
+                   ? FLAGS_batch_size * std::min(16, 50000 / FLAGS_batch_size)
+                   : 0);
+  nn::CrossEntropyLoss criterion;
+  const int end =
+      FLAGS_stop_after_epoch ? FLAGS_stop_after_epoch : FLAGS_epochs;
+  const int available = data.Size() / FLAGS_batch_size;
+  int steps = FLAGS_steps ? FLAGS_steps : available;
+  CHECK(steps > FLAGS_warmup && (FLAGS_synthetic || steps <= available));
+  CHECK(progress.epoch < end && progress.step == progress.epoch * steps);
+  for (int epoch = progress.epoch; epoch < end; ++epoch) {
+    model->Train();
+    float lr = FLAGS_lr * 0.5 *
+               (1 + std::cos(std::numbers::pi * epoch / FLAGS_epochs));
+    opt.set_learning_rate(lr);
+    std::vector<int> ids(data.Size());
+    std::iota(ids.begin(), ids.end(), 0);
+    std::shuffle(ids.begin(), ids.end(), progress.shuffle);
+    std::vector<int> shard;
+    for (int i = id; i < available * FLAGS_batch_size; i += world)
+      shard.push_back(ids[i]);
+    if (!FLAGS_indices.empty()) {
+      fs::create_directories(FLAGS_indices);
+      std::ofstream index(fs::path(FLAGS_indices) /
+                          (suffix + "-" + std::to_string(epoch + 1) + ".txt"));
+      for (int i = 0; i < steps * batch; ++i)
+        index << shard[i % shard.size()] << "\n";
+      CHECK(index);
+    }
+    Clock::time_point begin;
+    double total = 0;
+    for (int s = 0; s < steps; ++s) {
+      if (s == FLAGS_warmup) {
+        Sync(device);
+        impl->ResetMemPoolHighWatermarks(device);
+        begin = Clock::now();
+      }
+      auto [x, y] = data.Batch(&shard[(s % available) * batch], batch, device,
+                               FLAGS_augment ? &progress.augment : nullptr);
+      opt.ZeroGrad();
+      auto logits = (*train)({x})[0];
+      auto loss = criterion.Forward({logits, y})[0];
+      loss->Backward();
+      if (ddp) ddp->FinishGradSync();
+      ++progress.step;
+      std::string stem = std::to_string(progress.step);
+      if (!dump.empty()) {
+        State snapshot = {
+            {"x", x},
+            {"y", y},
+            {"logits", logits},
+            {"loss", loss},
+            {"lr", std::make_shared<Tensor>(&lr, std::vector<int64_t>{1},
+                                            DataType::kFLOAT32)}};
+        for (const auto& [name, p] : params)
+          snapshot.emplace("grad." + name, p->grad());
+        Save(dump / (stem + ".bin"), snapshot);
+      }
+      opt.Step();
+      if (!dump.empty()) Save(dump / (stem + "-after.bin"), state);
+      if (group)
+        parallel::comm::AllReduce(loss, parallel::comm::ReduceOpType::kAvg,
+                                  group);
+      float value = ScalarValue(loss);
+      CHECK(std::isfinite(value)) << "Nonfinite loss at step " << progress.step;
+      total += value;
+      if (id == 0 && FLAGS_log_interval > 0 &&
+          ((s + 1) % FLAGS_log_interval == 0 || s == 0))
+        std::cout << "step=" << progress.step << " epoch=" << epoch + 1
+                  << " lr=" << lr << " loss=" << value << std::endl;
+    }
+    Sync(device);
+    double seconds =
+        std::chrono::duration<double>(Clock::now() - begin).count();
+    auto [used, reserved] = impl->GetMemPoolPeakMB(device);
+    progress.epoch = epoch + 1;
+    if (!id)
+      std::cout << "train epoch=" << progress.epoch << " step=" << progress.step
+                << " lr=" << lr << " loss=" << total / steps
+                << " measured_steps=" << steps - FLAGS_warmup
+                << " seconds=" << seconds << " images_per_second="
+                << (steps - FLAGS_warmup) * FLAGS_batch_size / seconds
+                << " peak_mb=" << used << " reserved_mb=" << reserved
+                << std::endl;
+    if (test) Evaluate(*model, *test, device, batch, progress.epoch, dump);
+    if (!FLAGS_save.empty())
+      Save(fs::path(FLAGS_save) / (suffix + ".bin"), state, progress,
+           settings.str());
+    if (group) {
+      auto ready = std::make_shared<Tensor>(std::vector<int64_t>{1},
+                                            DataType::kFLOAT32, device);
+      ready->Fill(1.0f);
+      parallel::comm::AllReduce(ready, parallel::comm::ReduceOpType::kSum,
+                                group);
+      CHECK_EQ(ScalarValue(ready), world);
+    }
+  }
+}
+}  // namespace
+}  // namespace infini_train::cifar10
+int main(int argc, char** argv) {
+  google::InitGoogleLogging(argv[0]);
+  gflags::ParseCommandLineFlags(&argc, &argv, true);
+  infini_train::cifar10::Run();
+  google::ShutdownGoogleLogging();
+  return 0;
+}

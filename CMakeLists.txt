@@ -92,6 +92,9 @@ file(GLOB_RECURSE CPU_KERNELS ${PROJECT_SOURCE_DIR}/infini_train/src/kernels/cpu
 
 add_library(infini_train_cpu_kernels STATIC ${CPU_KERNELS})
 target_link_libraries(infini_train_cpu_kernels PUBLIC glog Eigen3::Eigen)
+if(APPLE)
+  target_link_libraries(infini_train_cpu_kernels PUBLIC "-framework Accelerate")
+endif()
 
 if(USE_OMP)
   add_compile_definitions(USE_OMP=1)
@@ -104,6 +107,9 @@ endif()
 
 if(USE_CUDA)
   add_compile_definitions(USE_CUDA=1)
+  if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES AND NOT DEFINED ENV{CUDAARCHS})
+    set(CMAKE_CUDA_ARCHITECTURES "75;80;90")
+  endif()
   enable_language(CUDA)
   find_package(CUDAToolkit REQUIRED)
   include_directories(${CUDAToolkit_INCLUDE_DIRS})
@@ -115,7 +121,15 @@ if(USE_CUDA)
   file(GLOB_RECURSE CUDA_KERNELS ${PROJECT_SOURCE_DIR}/infini_train/src/*.cu)
 
   add_library(infini_train_cuda_kernels STATIC ${CUDA_KERNELS})
-  set_target_properties(infini_train_cuda_kernels PROPERTIES CUDA_ARCHITECTURES "75;80;90")
+  find_path(CUDNN_INCLUDE_DIR cudnn.h HINTS ENV CUDNN_ROOT ${CUDAToolkit_ROOT} PATH_SUFFIXES include)
+  find_library(CUDNN_LIBRARY cudnn HINTS ENV CUDNN_ROOT ${CUDAToolkit_ROOT} PATH_SUFFIXES lib lib64)
+  if(CUDNN_INCLUDE_DIR AND CUDNN_LIBRARY)
+    add_compile_definitions(INFINITRAIN_CUDNN=1)
+    target_include_directories(infini_train_cuda_kernels PRIVATE ${CUDNN_INCLUDE_DIR})
+    target_link_libraries(infini_train_cuda_kernels PUBLIC ${CUDNN_LIBRARY})
+  else()
+    message(WARNING "CUDA vision operators require cuDNN. Set CUDNN_ROOT to enable them.")
+  endif()
 
   target_link_libraries(infini_train_cuda_kernels
     PUBLIC
@@ -208,6 +222,12 @@ function(link_infini_train_exe target_name)
   endif()
 
   get_property(_framework_archives GLOBAL PROPERTY INFINI_TRAIN_EXECUTABLE_ARCHIVES)
+  if(APPLE)
+    foreach(archive IN LISTS _framework_archives LINK_EXTRA_ARCHIVES)
+      target_link_libraries(${target_name} ${_link_scope} "$<LINK_LIBRARY:WHOLE_ARCHIVE,${archive}>")
+    endforeach()
+    return()
+  endif()
   target_link_libraries(${target_name} ${_link_scope}
     "-Wl,--start-group"
     "-Wl,--whole-archive"
@@ -239,6 +259,14 @@ add_executable(mnist
   example/mnist/net.cc
 )
 link_infini_train_exe(mnist)
+
+add_executable(cifar10
+  example/cifar10/main.cc
+  example/cifar10/net.cc
+  example/cifar10/dataset.cc
+  example/cifar10/state.cc
+)
+link_infini_train_exe(cifar10)
 
 add_executable(gpt2
   example/gpt2/main.cc

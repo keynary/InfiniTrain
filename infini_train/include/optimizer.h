@@ -77,6 +77,23 @@ class SGD : public Optimizer {
   static OptimizerCreatorNamed CreateNamed(float learning_rate);
 };
 
+// FP32 SGD with classical momentum and coupled L2 weight decay.
+class MomentumSGD final : public Optimizer {
+ public:
+  MomentumSGD(const NamedParameterList &params, float learning_rate,
+              float momentum, float weight_decay);
+  void Step() override;
+  std::unordered_map<std::string, std::shared_ptr<Tensor>> StateDict()
+      const override;
+  void LoadStateDict(
+      const std::unordered_map<std::string, std::shared_ptr<Tensor>> &state)
+      override;
+
+ private:
+  float momentum_, weight_decay_;
+  std::vector<std::shared_ptr<Tensor>> velocities_;
+};
+
 class Adam : public Optimizer {
  public:
   Adam(const std::vector<std::shared_ptr<Tensor>> &params,

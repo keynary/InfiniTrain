@@ -1,0 +1,309 @@
+#ifdef INFINITRAIN_CUDNN
+#include "infini_train/src/kernels/vision.h"
+
+#include <algorithm>
+#include <array>
+#include <cstddef>
+#include <limits>
+#include <map>
+#include <memory>
+#include <ostream>
+#include <vector>
+
+#include <cuda_runtime.h>
+
+#include "glog/logging.h"
+
+#include "infini_train/include/common/cuda/common_cuda.h"
+#include "infini_train/include/core/runtime/device_guard.h"
+#include "infini_train/include/datatype.h"
+#include "infini_train/include/device.h"
+#include "infini_train/include/dispatcher.h"
+#include "infini_train/include/tensor.h"
+
+#include "infini_train/src/core/runtime/cuda/cuda_runtime_common.h"
+
+#include <cudnn.h>
+
+namespace infini_train::vision {
+namespace {
+constexpr float kOne = 1.f, kZero = 0.f;
+constexpr int kThreads = 256;
+float* Ptr(Tensor* t) {
+  return t ? static_cast<float*>(t->DataPtr()) : nullptr;
+}
+void Check(cudnnStatus_t status) {
+  CHECK_EQ(status, CUDNN_STATUS_SUCCESS) << cudnnGetErrorString(status);
+}
+struct Handle {
+  cudnnHandle_t value;
+  Handle() { Check(cudnnCreate(&value)); }
+  ~Handle() { cudnnDestroy(value); }
+};
+struct TensorDesc {
+  cudnnTensorDescriptor_t desc;
+  TensorDesc(int n, int c, int h, int w) {
+    Check(cudnnCreateTensorDescriptor(&desc));
+    Check(cudnnSetTensor4dDescriptor(desc, CUDNN_TENSOR_NCHW, CUDNN_DATA_FLOAT,
+                                     n, c, h, w));
+  }
+  explicit TensorDesc(Tensor* t)
+      : TensorDesc(t->Dims()[0], t->Dims()[1], t->Dims()[2], t->Dims()[3]) {}
+  ~TensorDesc() { cudnnDestroyTensorDescriptor(desc); }
+  operator cudnnTensorDescriptor_t() const { return desc; }
+};
+
+template <typename Perf>
+Perf Pick(Perf* options, int count) {
+  for (int i = 0; i < count; ++i) {
+    const auto& p = options[i];
+    if (p.status == CUDNN_STATUS_SUCCESS && p.memory <= 256u * 1024 * 1024 &&
+        p.mathType == CUDNN_FMA_MATH)
+      return p;
+  }
+  LOG(FATAL) << "No FP32 convolution algorithm within workspace limit";
+  return {};
+}
+struct Plan {
+  TensorDesc x, y, b;
+  cudnnFilterDescriptor_t w;
+  cudnnConvolutionDescriptor_t conv;
+  cudnnConvolutionFwdAlgoPerf_t fwd{};
+  cudnnConvolutionBwdFilterAlgoPerf_t filter{};
+  cudnnConvolutionBwdDataAlgoPerf_t data{};
+  bool have_backward = false;
+  Plan(cudnnHandle_t handle, Call& a, Tensor* out)
+      : x(a.x), y(out), b(1, out->Dims()[1], 1, 1) {
+    auto s = a.spec;
+    Check(cudnnCreateFilterDescriptor(&w));
+    Check(cudnnSetFilter4dDescriptor(w, CUDNN_DATA_FLOAT, CUDNN_TENSOR_NCHW,
+                                     out->Dims()[1], a.x->Dims()[1] / s.groups,
+                                     s.kernel, s.kernel));
+    Check(cudnnCreateConvolutionDescriptor(&conv));
+    Check(cudnnSetConvolution2dDescriptor(
+        conv, s.padding, s.padding, s.stride, s.stride, 1, 1,
+        CUDNN_CROSS_CORRELATION, CUDNN_DATA_FLOAT));
+    Check(cudnnSetConvolutionGroupCount(conv, s.groups));
+    Check(cudnnSetConvolutionMathType(conv, CUDNN_FMA_MATH));
+    int count = 0;
+    cudnnConvolutionFwdAlgoPerf_t options[16];
+    Check(cudnnGetConvolutionForwardAlgorithm_v7(handle, x, w, conv, y, 16,
+                                                 &count, options));
+    fwd = Pick(options, count);
+  }
+  void Backward(cudnnHandle_t handle) {
+    if (have_backward) return;
+    int count = 0;
+    cudnnConvolutionBwdFilterAlgoPerf_t weights[16];
+    Check(cudnnGetConvolutionBackwardFilterAlgorithm_v7(handle, x, y, conv, w,
+                                                        16, &count, weights));
+    filter = Pick(weights, count);
+    cudnnConvolutionBwdDataAlgoPerf_t inputs[16];
+    Check(cudnnGetConvolutionBackwardDataAlgorithm_v7(handle, w, y, conv, x, 16,
+                                                      &count, inputs));
+    data = Pick(inputs, count);
+    have_backward = true;
+  }
+  ~Plan() {
+    cudnnDestroyFilterDescriptor(w);
+    cudnnDestroyConvolutionDescriptor(conv);
+  }
+};
+
+void Convolution(cudnnHandle_t handle, cudaStream_t stream, Call& a) {
+  auto* out = a.dy ? a.dy : a.y;
+  const auto& d = a.x->Dims();
+  const auto& o = out->Dims();
+  using Key = std::array<int, 10>;
+  const Key key = {a.x->GetDevice().index(),
+                   int(d[0]),
+                   int(d[1]),
+                   int(d[2]),
+                   int(d[3]),
+                   int(o[1]),
+                   a.spec.kernel,
+                   a.spec.stride,
+                   a.spec.padding,
+                   a.spec.groups};
+  static thread_local std::map<Key, std::unique_ptr<Plan>> cache;
+  if (cache.size() >= 256) cache.clear();
+  auto& plan = cache[key];
+  if (!plan) plan = std::make_unique<Plan>(handle, a, out);
+  auto& p = *plan;
+  if (a.dy) p.Backward(handle);
+  size_t bytes =
+      a.dy ? std::max(a.dw ? p.filter.memory : 0, a.dx ? p.data.memory : 0)
+           : p.fwd.memory;
+  void* space = nullptr;
+  if (bytes) CUDA_CHECK(cudaMallocAsync(&space, bytes, stream));
+  if (!a.dy) {
+    Check(cudnnConvolutionForward(handle, &kOne, p.x, Ptr(a.x), p.w,
+                                  Ptr(a.weight), p.conv, p.fwd.algo, space,
+                                  bytes, &kZero, p.y, Ptr(out)));
+    if (a.bias)
+      Check(cudnnAddTensor(handle, &kOne, p.b, Ptr(a.bias), &kOne, p.y,
+                           Ptr(out)));
+  } else {
+    if (a.dw)
+      Check(cudnnConvolutionBackwardFilter(
+          handle, &kOne, p.x, Ptr(a.x), p.y, Ptr(out), p.conv, p.filter.algo,
+          space, bytes, &kZero, p.w, Ptr(a.dw)));
+    if (a.dx)
+      Check(cudnnConvolutionBackwardData(handle, &kOne, p.w, Ptr(a.weight), p.y,
+                                         Ptr(out), p.conv, p.data.algo, space,
+                                         bytes, &kZero, p.x, Ptr(a.dx)));
+    if (a.db)
+      Check(cudnnConvolutionBackwardBias(handle, &kOne, p.y, Ptr(out), &kZero,
+                                         p.b, Ptr(a.db)));
+  }
+  if (space) CUDA_CHECK(cudaFreeAsync(space, stream));
+}
+
+__global__ void SaveEvalStats(int ch, float eps, const float* rm,
+                              const float* rv, float* mean, float* inv) {
+  int c = blockIdx.x * blockDim.x + threadIdx.x;
+  if (c < ch) {
+    mean[c] = rm[c];
+    inv[c] = rsqrtf(rv[c] + eps);
+  }
+}
+__global__ void EvalGrad(int n, int channels, int area, const float* x,
+                         const float* dy, const float* gamma, const float* mean,
+                         const float* inv, float* dx, float* dw, float* db) {
+  int c = blockIdx.x, t = threadIdx.x;
+  __shared__ float sums[kThreads], dots[kThreads];
+  float sum = 0, dot = 0;
+  for (int j = t; j < n * area; j += kThreads) {
+    int i = ((j / area) * channels + c) * area + j % area;
+    if (dx) dx[i] = dy[i] * gamma[c] * inv[c];
+    sum += dy[i];
+    dot += dy[i] * (x[i] - mean[c]);
+  }
+  sums[t] = sum;
+  dots[t] = dot;
+  __syncthreads();
+  for (int s = kThreads / 2; s > 0; s >>= 1) {
+    if (t < s) {
+      sums[t] += sums[t + s];
+      dots[t] += dots[t + s];
+    }
+    __syncthreads();
+  }
+  if (t == 0) {
+    if (db) db[c] = sums[0];
+    if (dw) dw[c] = dots[0] * inv[c];
+  }
+}
+void BatchNorm(cudnnHandle_t handle, cudaStream_t stream, Call& a) {
+  const auto& d = a.x->Dims();
+  int ch = d[1];
+  TensorDesc x(a.x), params(1, ch, 1, 1);
+  double eps = std::max(1.e-5, static_cast<double>(a.spec.eps));
+  constexpr auto mode = CUDNN_BATCHNORM_SPATIAL;
+  if (!a.dy) {
+    if (a.spec.training) {
+      Check(cudnnBatchNormalizationForwardTraining(
+          handle, mode, &kOne, &kZero, x, Ptr(a.x), x, Ptr(a.y), params,
+          Ptr(a.weight), Ptr(a.bias), a.spec.momentum, Ptr(a.running_mean),
+          Ptr(a.running_var), eps, Ptr(a.mean), Ptr(a.inv_std)));
+    } else {
+      Check(cudnnBatchNormalizationForwardInference(
+          handle, mode, &kOne, &kZero, x, Ptr(a.x), x, Ptr(a.y), params,
+          Ptr(a.weight), Ptr(a.bias), Ptr(a.running_mean), Ptr(a.running_var),
+          eps));
+      SaveEvalStats<<<(ch + kThreads - 1) / kThreads, kThreads, 0, stream>>>(
+          ch, eps, Ptr(a.running_mean), Ptr(a.running_var), Ptr(a.mean),
+          Ptr(a.inv_std));
+    }
+  } else if (a.spec.training) {
+    // cuDNN requires all three outputs even if some inputs are frozen.
+    std::vector<std::unique_ptr<Tensor>> scratch;
+    auto ptr = [&](Tensor* t, Tensor* like) {
+      if (t) return Ptr(t);
+      scratch.push_back(std::make_unique<Tensor>(
+          like->Dims(), DataType::kFLOAT32, like->GetDevice()));
+      return Ptr(scratch.back().get());
+    };
+    auto *dx = ptr(a.dx, a.x), *dw = ptr(a.dw, a.weight),
+         *db = ptr(a.db, a.weight);
+    Check(cudnnBatchNormalizationBackward(handle, mode, &kOne, &kZero, &kOne,
+                                          &kZero, x, Ptr(a.x), x, Ptr(a.dy), x,
+                                          dx, params, Ptr(a.weight), dw, db,
+                                          eps, Ptr(a.mean), Ptr(a.inv_std)));
+  } else {
+    EvalGrad<<<ch, kThreads, 0, stream>>>(
+        d[0], ch, d[2] * d[3], Ptr(a.x), Ptr(a.dy), Ptr(a.weight), Ptr(a.mean),
+        Ptr(a.inv_std), Ptr(a.dx), Ptr(a.dw), Ptr(a.db));
+  }
+}
+
+__global__ void Activate(int n, float cap, const float* x, const float* dy,
+                         float* dst) {
+  int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i < n)
+    dst[i] = dy ? (x[i] > 0 && x[i] < cap ? dy[i] : 0.f)
+                : fminf(cap, fmaxf(x[i], 0.f));
+}
+__global__ void GlobalPool(int area, const float* x, const float* dy,
+                           float* out) {
+  int offset = blockIdx.x * area, t = threadIdx.x;
+  if (dy) {
+    float value = dy[blockIdx.x] / area;
+    for (int j = t; j < area; j += blockDim.x) out[offset + j] = value;
+  } else {
+    float sum = 0;
+    for (int j = t; j < area; j += blockDim.x) sum += x[offset + j];
+    for (int s = 16; s > 0; s /= 2) sum += __shfl_down_sync(0xffffffff, sum, s);
+    if (t == 0) out[blockIdx.x] = sum / area;
+  }
+}
+void RunCuda(Call* args) {
+  auto& a = *args;
+  auto device = a.x->GetDevice();
+  core::DeviceGuard guard(device);
+  auto stream = dynamic_cast<core::cuda::CudaStream*>(
+                    core::GetDeviceGuardImpl(device.type())->GetStream(device))
+                    ->cuda_stream();
+  auto s = a.spec;
+  if (s.op == Op::kRelu || s.op == Op::kRelu6) {
+    int count = a.x->NumElements();
+    Activate<<<(count + kThreads - 1) / kThreads, kThreads, 0, stream>>>(
+        count,
+        s.op == Op::kRelu6 ? 6.f : std::numeric_limits<float>::infinity(),
+        Ptr(a.x), Ptr(a.dy), Ptr(a.dy ? a.dx : a.y));
+  } else if (s.op == Op::kGlobalAverage) {
+    const auto& d = a.x->Dims();
+    GlobalPool<<<d[0] * d[1], 32, 0, stream>>>(d[2] * d[3], Ptr(a.x), Ptr(a.dy),
+                                               Ptr(a.dy ? a.dx : a.y));
+  } else {
+    static thread_local std::map<int, Handle> handles;
+    auto handle = handles[device.index()].value;
+    Check(cudnnSetStream(handle, stream));
+    if (s.op == Op::kConv)
+      Convolution(handle, stream, a);
+    else if (s.op == Op::kBatchNorm)
+      BatchNorm(handle, stream, a);
+    else {
+      cudnnPoolingDescriptor_t pool;
+      Check(cudnnCreatePoolingDescriptor(&pool));
+      Check(cudnnSetPooling2dDescriptor(
+          pool, CUDNN_POOLING_MAX_DETERMINISTIC, CUDNN_PROPAGATE_NAN, s.kernel,
+          s.kernel, s.padding, s.padding, s.stride, s.stride));
+      TensorDesc x(a.x), y(a.y);
+      if (a.dy)
+        Check(cudnnPoolingBackward(handle, pool, &kOne, y, Ptr(a.y), y,
+                                   Ptr(a.dy), x, Ptr(a.x), &kZero, x,
+                                   Ptr(a.dx)));
+      else
+        Check(cudnnPoolingForward(handle, pool, &kOne, x, Ptr(a.x), &kZero, y,
+                                  Ptr(a.y)));
+      Check(cudnnDestroyPoolingDescriptor(pool));
+    }
+  }
+  CUDA_CHECK(cudaGetLastError());
+}
+REGISTER_KERNEL(Device::DeviceType::kCUDA, VisionForward, RunCuda)
+REGISTER_KERNEL(Device::DeviceType::kCUDA, VisionBackward, RunCuda)
+}  // namespace
+}  // namespace infini_train::vision
+#endif

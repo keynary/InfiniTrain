@@ -56,4 +56,17 @@ TEST_P(AutogradLossTest, CrossEntropyForwardAndBackwardValues) {
   test::ExpectTensorNear(grad_inputs[0], expected_grad, 1e-5f);
 }
 
+TEST_P(AutogradLossTest, ExtremeLogitsRemainFinite) {
+  std::vector<float> values{-500.f, 500.f};
+  auto logits =
+      std::make_shared<Tensor>(values.data(), std::vector<int64_t>{1, 2},
+                               DataType::kFLOAT32, GetDevice());
+  auto target = std::make_shared<Tensor>(std::vector<int64_t>{1},
+                                         DataType::kINT64, GetDevice());
+  target->Fill(0);
+  auto loss =
+      std::make_shared<autograd::CrossEntropy>()->Apply({logits, target})[0];
+  test::ExpectTensorNear(loss, 1000.f, 1e-5f);
+}
+
 INFINI_TRAIN_REGISTER_TEST(AutogradLossTest);

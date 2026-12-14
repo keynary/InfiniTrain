@@ -405,6 +405,14 @@ std::vector<std::shared_ptr<Tensor>> Module::operator()(
   return output_tensors;
 }
 
+void Module::Train(bool mode) {
+  Apply([mode](Module *module) { module->training_ = mode; });
+}
+
+void Module::Eval() { Train(false); }
+
+bool Module::IsTraining() const { return training_; }
+
 void Module::To(Device device) {
   if (device == device_) {
     return;
