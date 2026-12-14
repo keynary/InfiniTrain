@@ -2,6 +2,7 @@
 
 import argparse
 import hashlib
+import os
 from pathlib import Path
 import subprocess
 import tempfile
@@ -21,7 +22,12 @@ def run(binary, data, model, device, root):
     ]
 
     def execute(name, *options):
-        log = subprocess.check_output(base + list(options), text=True)
+        env = dict(
+            os.environ,
+            INFINITRAIN_CUDNN_DETERMINISTIC="1",
+            CUBLAS_WORKSPACE_CONFIG=":4096:8",
+        )
+        log = subprocess.check_output(base + list(options), text=True, env=env)
         (root / f"{name}.log").write_text(log)
         return [line for line in log.splitlines() if line.startswith("eval epoch=")]
 

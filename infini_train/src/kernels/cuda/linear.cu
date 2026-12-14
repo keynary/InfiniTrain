@@ -152,6 +152,22 @@ std::shared_ptr<Tensor> LinearForward(const std::shared_ptr<Tensor> &input,
   return output;
 }
 
+// Narrow heads fit in a warp. Adjacent lanes read the same row, and four
+// independent sums avoid a long FADD dependency chain.
+__global__ void NarrowBiasKernel(const float *gradient, float *bias, int rows,
+                                 int cols) {
+  int c = threadIdx.x;
+  if (c >= cols) return;
+  float partial[4] = {};
+  for (int r = 0; r < rows; r += 4) {
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      if (r + j < rows) partial[j] += gradient[(r + j) * cols + c];
+    }
+  }
+  bias[c] = ((partial[0] + partial[1]) + partial[2]) + partial[3];
+}
+
 template <int BLOCK_SIZE, typename TIn, typename TOut>
 __global__ void ReduceRowsKernel(const TIn *__restrict__ input,
                                  TOut *__restrict__ output, int64_t num_rows,
@@ -354,6 +370,13 @@ std::shared_ptr<Tensor> LinearBackwardBias(
           ->cuda_stream();
 
   // d_bias = \sum_i(i=0, bs-1) d_output[i]
+  if (compute_dtype == DataType::kFLOAT32 && bs <= 128 && out_features <= 32) {
+    NarrowBiasKernel<<<1, 32, 0, cuda_stream>>>(
+        static_cast<const float *>(grad_output->DataPtr()),
+        static_cast<float *>(grad_bias->DataPtr()), bs, out_features);
+    CUDA_CHECK(cudaGetLastError());
+    return grad_bias;
+  }
   // TODO(dcj): use thrust::fill or reduce kernel do this
   constexpr int BLOCK_SIZE = 256;
   switch (compute_dtype) {

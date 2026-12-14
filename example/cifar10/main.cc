@@ -69,6 +69,9 @@ DEFINE_string(
     dump, "",
     "Export topology, inputs, gradients and states for reference comparison");
 DEFINE_string(indices, "", "Write this rank's sample indices per epoch");
+DEFINE_string(replay_indices, "",
+              "Replay one unaugmented local batch from a sampler log for "
+              "gradient verification");
 DEFINE_int32(log_interval, 50,
              "Print train metrics every N steps (0 disables)");
 namespace infini_train::cifar10 {
@@ -237,6 +240,16 @@ void Run() {
     std::vector<int> shard;
     for (int i = id; i < available * FLAGS_batch_size; i += world)
       shard.push_back(ids[i]);
+    if (!FLAGS_replay_indices.empty()) {
+      CHECK(world == 1 && FLAGS_steps == 1 && FLAGS_epochs == 1 &&
+            !FLAGS_augment && !bench && FLAGS_save.empty() &&
+            !FLAGS_dump.empty());
+      std::ifstream replay(FLAGS_replay_indices);
+      for (int i = 0; i < batch; ++i) {
+        CHECK(replay >> shard[i]);
+        CHECK(shard[i] >= 0 && shard[i] < data.Size());
+      }
+    }
     if (!FLAGS_indices.empty()) {
       fs::create_directories(FLAGS_indices);
       std::ofstream index(fs::path(FLAGS_indices) /

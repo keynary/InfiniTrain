@@ -4,10 +4,12 @@
 #include <algorithm>
 #include <array>
 #include <cstddef>
+#include <cstdlib>
 #include <limits>
 #include <map>
 #include <memory>
 #include <ostream>
+#include <string_view>
 #include <vector>
 
 #include <cuda_runtime.h>
@@ -53,11 +55,20 @@ struct TensorDesc {
   operator cudnnTensorDescriptor_t() const { return desc; }
 };
 
+bool Deterministic() {
+  static const bool deterministic = [] {
+    const auto* value = std::getenv("INFINITRAIN_CUDNN_DETERMINISTIC");
+    return value && std::string_view(value) == "1";
+  }();
+  return deterministic;
+}
+
 template <typename Perf>
-Perf Pick(Perf* options, int count) {
+Perf Pick(Perf* options, int count, size_t max_bytes = 256u * 1024 * 1024) {
   for (int i = 0; i < count; ++i) {
     const auto& p = options[i];
-    if (p.status == CUDNN_STATUS_SUCCESS && p.memory <= 256u * 1024 * 1024 &&
+    if (Deterministic() && p.determinism != CUDNN_DETERMINISTIC) continue;
+    if (p.status == CUDNN_STATUS_SUCCESS && p.memory <= max_bytes &&
         p.mathType == CUDNN_FMA_MATH)
       return p;
   }
@@ -97,7 +108,10 @@ struct Plan {
     cudnnConvolutionBwdFilterAlgoPerf_t weights[16];
     Check(cudnnGetConvolutionBackwardFilterAlgorithm_v7(handle, x, y, conv, w,
                                                         16, &count, weights));
-    filter = Pick(weights, count);
+    // Large, early feature maps can exceed the normal scratch budget for
+    // deterministic FFT weight gradients. Only expand it for reproducible runs.
+    filter =
+        Pick(weights, count, (Deterministic() ? 1024u : 256u) * 1024 * 1024);
     cudnnConvolutionBwdDataAlgoPerf_t inputs[16];
     Check(cudnnGetConvolutionBackwardDataAlgorithm_v7(handle, w, y, conv, x, 16,
                                                       &count, inputs));
@@ -109,6 +123,43 @@ struct Plan {
     cudnnDestroyConvolutionDescriptor(conv);
   }
 };
+
+__device__ float WarpSum(float value) {
+  for (int distance = 16; distance; distance /= 2)
+    value += __shfl_down_sync(0xffffffff, value, distance);
+  return value;
+}
+
+// Reproducible accumulation for 3x3 depthwise filters. Each block owns one
+// coefficient, so there are no atomic additions or cross-block dependencies.
+__global__ void DepthwiseFilter(const float* x, const float* dy, float* dw,
+                                int n, int channels, int height, int width,
+                                int oh, int ow, int stride) {
+  __shared__ float partial[8];
+  const int tap = blockIdx.x % 9, channel = blockIdx.x / 9;
+  const int lane = threadIdx.x % 32, warp = threadIdx.x / 32,
+            warps = blockDim.x / 32;
+  float dot = 0.f;
+  for (int sample = warp; sample < n; sample += warps) {
+    const int plane = sample * channels + channel;
+    for (int pos = lane; pos < oh * ow; pos += 32) {
+      const int row = (pos / ow) * stride + tap / 3 - 1;
+      const int col = (pos % ow) * stride + tap % 3 - 1;
+      if (static_cast<unsigned>(row) < height &&
+          static_cast<unsigned>(col) < width) {
+        dot = fmaf(x[(plane * height + row) * width + col],
+                   dy[plane * oh * ow + pos], dot);
+      }
+    }
+  }
+  dot = WarpSum(dot);
+  if (lane == 0) partial[warp] = dot;
+  __syncthreads();
+  if (warp == 0) {
+    float result = WarpSum(lane < warps ? partial[lane] : 0.f);
+    if (lane == 0) dw[blockIdx.x] = result;
+  }
+}
 
 void Convolution(cudnnHandle_t handle, cudaStream_t stream, Call& a) {
   auto* out = a.dy ? a.dy : a.y;
@@ -131,9 +182,12 @@ void Convolution(cudnnHandle_t handle, cudaStream_t stream, Call& a) {
   if (!plan) plan = std::make_unique<Plan>(handle, a, out);
   auto& p = *plan;
   if (a.dy) p.Backward(handle);
-  size_t bytes =
-      a.dy ? std::max(a.dw ? p.filter.memory : 0, a.dx ? p.data.memory : 0)
-           : p.fwd.memory;
+  const bool direct_filter = a.dw && Deterministic() && a.spec.groups == d[1] &&
+                             o[1] == d[1] && a.spec.kernel == 3 &&
+                             a.spec.padding == 1;
+  size_t bytes = a.dy ? std::max(a.dw && !direct_filter ? p.filter.memory : 0,
+                                 a.dx ? p.data.memory : 0)
+                      : p.fwd.memory;
   void* space = nullptr;
   if (bytes) CUDA_CHECK(cudaMallocAsync(&space, bytes, stream));
   if (!a.dy) {
@@ -144,7 +198,11 @@ void Convolution(cudnnHandle_t handle, cudaStream_t stream, Call& a) {
       Check(cudnnAddTensor(handle, &kOne, p.b, Ptr(a.bias), &kOne, p.y,
                            Ptr(out)));
   } else {
-    if (a.dw)
+    if (direct_filter) {
+      DepthwiseFilter<<<d[1] * 9, 32 * std::min(8, int(d[0])), 0, stream>>>(
+          Ptr(a.x), Ptr(out), Ptr(a.dw), d[0], d[1], d[2], d[3], o[2], o[3],
+          a.spec.stride);
+    } else if (a.dw)
       Check(cudnnConvolutionBackwardFilter(
           handle, &kOne, p.x, Ptr(a.x), p.y, Ptr(out), p.conv, p.filter.algo,
           space, bytes, &kZero, p.w, Ptr(a.dw)));

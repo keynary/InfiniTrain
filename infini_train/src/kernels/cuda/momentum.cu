@@ -15,7 +15,8 @@ __global__ void Update(size_t n, float* p, const float* g, float* v, float lr,
                        float momentum, float decay) {
   size_t i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i < n) {
-    float u = momentum * v[i] + (g[i] + decay * p[i]);
+    // Round the scaled velocity before adding the regularized gradient.
+    float u = __fmul_rn(momentum, v[i]) + fmaf(decay, p[i], g[i]);
     v[i] = u;
     p[i] -= lr * u;
   }

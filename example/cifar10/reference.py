@@ -52,14 +52,37 @@ class Reference(nn.Module):
                 self.add_module(key, layer)
             self.graph.append((key, source, skip))
 
-    def forward(self, x):
+    def forward(self, x, trace=None):
         values = [x]
         for key, source, skip in self.graph:
             if skip >= 0:
                 values.append(values[source] + values[skip])
             else:
                 values.append(getattr(self, key)(values[source]))
+                if trace is not None:
+                    trace[key] = values[-1].detach().cpu()
         return values[-1]
+
+
+def compare_layers(root, trace):
+    actual = read_dump(root / "layers.bin")
+    if actual.keys() != trace.keys():
+        raise ValueError("incomplete layer capture")
+    with (root / "layers.csv").open("w", newline="") as f:
+        writer = csv.writer(f)
+        writer.writerow(["name", "max_abs", "mismatches", "sign_changes"])
+        for name, ref in trace.items():
+            x = actual[name]
+            if x.shape != ref.shape:
+                raise ValueError(f"layer shape mismatch {name}")
+            writer.writerow(
+                [
+                    name,
+                    (x - ref).abs().max().item(),
+                    (x != ref).sum().item(),
+                    ((x > 0) != (ref > 0)).sum().item(),
+                ]
+            )
 
 
 def stats(actual, reference):
@@ -123,7 +146,10 @@ def compare(root, device):
         after = read_dump(root / f"{step}-after.bin")
         opt.param_groups[0]["lr"] = batch["lr"].item()
         opt.zero_grad(set_to_none=True)
-        logits = model(batch["x"].to(device))
+        trace = {} if step == start + 1 and (root / "layers.bin").exists() else None
+        logits = model(batch["x"].to(device), trace)
+        if trace is not None:
+            compare_layers(root, trace)
         loss = nn.functional.cross_entropy(logits, batch["y"].to(device))
         loss.backward()
         record(
@@ -139,7 +165,16 @@ def compare(root, device):
         if step == start + 1:
             limit = {"max_abs": 1e-3, "rel_l2": 1e-4} if cuda else {"max_abs": 1e-4}
             record(step, "logits", "logits", batch["logits"], logits, limit)
+            # Also report the norm of the complete gradient vector. The per-tensor
+            # limits above remain mandatory even for nearly zero gradients.
+            squared_diff = 0.0
+            squared_ref = 0.0
             for name, p in model.named_parameters():
+                g = p.grad.detach().cpu().double()
+                squared_diff += (
+                    (batch["grad." + name].double() - g).square().sum().item()
+                )
+                squared_ref += g.square().sum().item()
                 record(
                     step,
                     "grad",
@@ -148,6 +183,9 @@ def compare(root, device):
                     p.grad,
                     {"rel_l2": 1e-3 if cuda else 1e-4},
                 )
+            print(
+                f"global_gradient_rel_l2={np.sqrt(squared_diff)/(np.sqrt(squared_ref)+1.e-12):.9g}"
+            )
         opt.step()
         if step == start + 1:
             for name, value in model.state_dict().items():
@@ -198,9 +236,25 @@ def main():
         "dump", type=Path, help="Directory with graph.txt and initial.bin"
     )
     parser.add_argument("--device", choices=["cpu", "cuda"], default="cpu")
+    parser.add_argument(
+        "--deterministic",
+        action="store_true",
+        help="Select deterministic CUDA convolutions for independent replay",
+    )
+    parser.add_argument(
+        "--cpu-im2col",
+        action="store_true",
+        help="Use the ATen CPU convolution path for the im2col comparison",
+    )
     args = parser.parse_args()
+    if args.cpu_im2col:
+        if args.device != "cpu":
+            parser.error("--cpu-im2col requires CPU")
+        torch.backends.nnpack.set_flags(False)
+        torch.backends.mkldnn.enabled = False
     torch.backends.cuda.matmul.allow_tf32 = False
     torch.backends.cudnn.allow_tf32 = False
+    torch.backends.cudnn.deterministic = args.deterministic
     if not compare(args.dump, args.device):
         raise SystemExit(1)
 

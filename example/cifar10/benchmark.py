@@ -2,6 +2,7 @@
 
 import argparse
 import csv
+import os
 import subprocess
 import tempfile
 import time
@@ -100,13 +101,26 @@ def main():
     parser.add_argument("--lr", type=float, default=0.001)
     parser.add_argument("--ranks", type=int, default=1)
     parser.add_argument("--launcher", type=Path)
+    parser.add_argument(
+        "--cpu-im2col",
+        action="store_true",
+        help="Use the ATen CPU convolution path for the im2col comparison",
+    )
     args = parser.parse_args()
+    if args.cpu_im2col:
+        if args.device != "cpu":
+            parser.error("--cpu-im2col requires CPU")
+        torch.backends.nnpack.set_flags(False)
+        torch.backends.mkldnn.enabled = False
     if args.ranks > 1 and (not args.launcher or args.device != "cuda"):
         parser.error("multi-GPU runs need --launcher and --device cuda")
     if args.steps < 1 or args.warmup < 0 or args.repeat < 1 or args.ranks < 1:
         parser.error("invalid benchmark length or number of ranks")
     torch.backends.cuda.matmul.allow_tf32 = False
     torch.backends.cudnn.allow_tf32 = False
+    deterministic = os.getenv("INFINITRAIN_CUDNN_DETERMINISTIC") == "1"
+    torch.backends.cudnn.deterministic = deterministic
+    print(f"deterministic cuDNN convolutions={deterministic}")
     print(
         f"torch={torch.__version__} threads={torch.get_num_threads()} CUDA={torch.version.cuda}"
     )
